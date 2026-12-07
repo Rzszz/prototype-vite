@@ -55,6 +55,7 @@ export default function Billing() {
   const [detailId, setDetailId] = useState(null);
   const [method, setMethod] = useState('Transfer Bank');
   const [amount, setAmount] = useState('');
+  const [notes, setNotes] = useState('');
   const [err, setErr] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [dateFilter, setDateFilter] = useState('');
@@ -92,12 +93,9 @@ export default function Billing() {
   const isCancelled = (i) =>
     ['batal', 'dibatalkan', 'cancelled'].includes(String(i?.status_dokumen || '').toLowerCase());
 
-  const isPaid = (i) =>
-    ['lunas', 'paid'].includes(String(i?.status_pembayaran || '').toLowerCase());
-
   const totalOf = (i) => Number(i?.grand_total ?? i?.total_tagihan ?? i?.total ?? 0);
   const noOf = (i) => i?.nomor_invoice || i?.no_invoice || '-';
-  const dateOf = (i) => String(i?.tanggal_terbit || i?.created_at || '').slice(0, 10) || '-';
+  const dateOf = (i) => String(i?.tanggal_terbit || i?.tanggal_invoice || i?.created_at || '').slice(0, 10) || '-';
   const dueOf = (i) => (i?.jatuh_tempo ? String(i.jatuh_tempo).slice(0, 10) : null);
   const orderNoOf = (i) => i?.order?.nomor_order || i?.order_id || '-';
   const outletName = (i) => i?.outlet?.nama_outlet || i?.outlet?.nama || '-';
@@ -108,12 +106,32 @@ export default function Billing() {
   const paidOf = (i) => {
     if (!i) return 0;
     const total = totalOf(i);
-    if (isPaid(i)) return total;
+    if (i.is_lunas === true) return total;
+    if (['lunas', 'paid'].includes(String(i?.status_pembayaran || '').toLowerCase())) {
+      return total;
+    }
+    if (i.jumlah_terbayar != null) {
+      return Math.min(total, Math.max(0, Number(i.jumlah_terbayar)));
+    }
     if (i.sisa_tagihan != null) {
-      return Math.max(0, total - Number(i.sisa_tagihan));
+      return Math.min(total, Math.max(0, total - Number(i.sisa_tagihan)));
     }
     return paymentsOf(i).reduce((s, p) => s + Number(p.jumlah_bayar ?? p.nominal ?? 0), 0);
   };
+
+  const isPaid = (i) => {
+    if (!i || isCancelled(i)) return false;
+    if (i.is_lunas === true) return true;
+    if (['lunas', 'paid'].includes(String(i?.status_pembayaran || '').toLowerCase())) return true;
+    const total = totalOf(i);
+    if (total > 0) {
+      if (i.sisa_tagihan != null && Number(i.sisa_tagihan) <= 0) return true;
+      if (paidOf(i) >= total) return true;
+    }
+    return false;
+  };
+
+  const sisaOf = (i) => (isPaid(i) ? 0 : Math.max(0, totalOf(i) - paidOf(i)));
 
   const overdue = (i) => !isPaid(i) && !isCancelled(i) && Boolean(dueOf(i)) && dueOf(i) < todayISO();
 
@@ -123,13 +141,14 @@ export default function Billing() {
 
   const payInvoice = invoices.find((i) => i.id === payId);
   const detailInvoice = invoices.find((i) => i.id === detailId);
-  const sisaBayar = payInvoice ? Math.max(0, totalOf(payInvoice) - paidOf(payInvoice)) : 0;
+  const sisaBayar = payInvoice ? sisaOf(payInvoice) : 0;
 
   useEffect(() => {
     if (payId && payInvoice) {
-      const sisa = Math.max(0, totalOf(payInvoice) - paidOf(payInvoice));
+      const sisa = sisaOf(payInvoice);
       setAmount(String(sisa));
       setMethod('Transfer Bank');
+      setNotes('');
       setErr('');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -137,8 +156,8 @@ export default function Billing() {
 
   const progressLabel = (i) => {
     const p = paidOf(i);
-    if (p === 0) return 'Belum dibayar';
     if (isPaid(i)) return 'Lunas';
+    if (p === 0) return 'Belum dibayar';
     return `${formatRupiah(p)} / ${formatRupiah(totalOf(i))}`;
   };
 
@@ -150,6 +169,10 @@ export default function Billing() {
   };
 
   const submitPay = async () => {
+    if (sisaBayar <= 0) {
+      setErr('Invoice ini sudah lunas (sisa tagihan Rp 0).');
+      return;
+    }
     const amt = Number(amount);
     if (!amt || amt <= 0) {
       setErr('Nominal diterima wajib diisi.');
@@ -166,10 +189,13 @@ export default function Billing() {
         method: 'POST',
         body: JSON.stringify({
           invoice_id: payInvoice.id,
+          nomor_pembayaran: `PAY-${Date.now().toString().slice(-6)}`,
           tanggal_bayar: todayISO(),
           jumlah_bayar: amt,
+          metode_bayar: method,
           metode_pembayaran: method,
-          keterangan: 'Pembayaran Tagihan',
+          catatan: notes.trim() || 'Pembayaran Tagihan',
+          keterangan: notes.trim() || 'Pembayaran Tagihan',
         }),
       });
 
@@ -233,7 +259,7 @@ export default function Billing() {
         <StatCard icon={<ReceiptLongRoundedIcon />} value={totalRows} label="Total Invoice" />
         <StatCard
           icon={<ScheduleRoundedIcon />}
-          value={formatRupiah(unpaid.reduce((s, i) => s + Math.max(0, totalOf(i) - paidOf(i)), 0))}
+          value={formatRupiah(unpaid.reduce((s, i) => s + sisaOf(i), 0))}
           label="Sisa Tagihan (Halaman)"
           color="warning"
         />
@@ -297,18 +323,18 @@ export default function Billing() {
             <CircularProgress size={28} />
           </Box>
         ) : (
-          <Table size="small">
+          <Table size="small" sx={{ minWidth: 1080 }}>
             <TableHead>
               <TableRow>
-                <TableCell>No. Invoice</TableCell>
-                <TableCell>Tanggal</TableCell>
-                <TableCell>Outlet</TableCell>
-                <TableCell>Sales</TableCell>
-                <TableCell align="right">Total</TableCell>
-                <TableCell>Syarat</TableCell>
-                <TableCell>Progress Bayar</TableCell>
-                <TableCell>Status</TableCell>
-                <TableCell align="right">Aksi</TableCell>
+                <TableCell sx={{ whiteSpace: 'nowrap' }}>No. Invoice</TableCell>
+                <TableCell sx={{ whiteSpace: 'nowrap' }}>Tanggal</TableCell>
+                <TableCell sx={{ whiteSpace: 'nowrap' }}>Outlet</TableCell>
+                <TableCell sx={{ whiteSpace: 'nowrap' }}>Sales</TableCell>
+                <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>Total</TableCell>
+                <TableCell sx={{ whiteSpace: 'nowrap' }}>Syarat</TableCell>
+                <TableCell sx={{ whiteSpace: 'nowrap' }}>Progress Bayar</TableCell>
+                <TableCell sx={{ whiteSpace: 'nowrap' }}>Status</TableCell>
+                <TableCell align="right" sx={{ whiteSpace: 'nowrap' }}>Aksi</TableCell>
               </TableRow>
             </TableHead>
             <TableBody>
@@ -320,40 +346,42 @@ export default function Billing() {
                     onClick={() => setDetailId(i.id)}
                     sx={{ cursor: 'pointer', opacity: isCancelled(i) ? 0.6 : 1 }}
                   >
-                    <TableCell>
-                      <Typography sx={{ fontFamily: 'monospace', fontSize: 13, fontWeight: 700 }}>
+                    <TableCell sx={{ whiteSpace: 'nowrap' }}>
+                      <Typography sx={{ fontFamily: 'monospace', fontSize: 13, fontWeight: 700, whiteSpace: 'nowrap' }}>
                         {noOf(i)}
                       </Typography>
-                      <Typography variant="caption" color="text.secondary" sx={{ fontFamily: 'monospace', display: 'block' }}>
+                      <Typography variant="caption" color="text.secondary" sx={{ fontFamily: 'monospace', display: 'block', whiteSpace: 'nowrap' }}>
                         {orderNoOf(i)}
                       </Typography>
                     </TableCell>
-                    <TableCell sx={{ fontFamily: 'monospace', fontSize: 13 }}>{dateOf(i)}</TableCell>
-                    <TableCell>
-                      <Box sx={{ maxWidth: 170, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 600 }}>
+                    <TableCell sx={{ fontFamily: 'monospace', fontSize: 13, whiteSpace: 'nowrap' }}>
+                      {dateOf(i)}
+                    </TableCell>
+                    <TableCell sx={{ whiteSpace: 'nowrap' }}>
+                      <Box sx={{ maxWidth: 180, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 600 }}>
                         {outletName(i)}
                       </Box>
                     </TableCell>
-                    <TableCell>
-                      <Box sx={{ maxWidth: 140, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    <TableCell sx={{ whiteSpace: 'nowrap' }}>
+                      <Box sx={{ maxWidth: 150, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {salesName(i)}
                       </Box>
                     </TableCell>
                     <TableCell align="right" sx={{ whiteSpace: 'nowrap', fontWeight: 700 }}>
                       {formatRupiah(totalOf(i))}
                     </TableCell>
-                    <TableCell>
+                    <TableCell sx={{ whiteSpace: 'nowrap' }}>
                       <Box sx={{ maxWidth: 180, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 12.5 }}>
                         {syaratLabel(i)}
                       </Box>
                     </TableCell>
                     <TableCell sx={{ whiteSpace: 'nowrap' }}>
-                      <Typography variant="caption" fontWeight={700} color={isPaid(i) ? 'success.main' : paidOf(i) > 0 ? 'info.main' : 'text.secondary'}>
+                      <Typography variant="caption" fontWeight={700} color={isPaid(i) ? 'success.main' : paidOf(i) > 0 ? 'info.main' : 'text.secondary'} sx={{ whiteSpace: 'nowrap' }}>
                         {progressLabel(i)}
                       </Typography>
                     </TableCell>
-                    <TableCell>
-                      <Stack direction="row" spacing={0.5} alignItems="center">
+                    <TableCell sx={{ whiteSpace: 'nowrap' }}>
+                      <Stack direction="row" spacing={0.5} alignItems="center" sx={{ whiteSpace: 'nowrap' }}>
                         <StatusChip
                           kind="paid"
                           status={isPaid(i) ? 'yes' : isCancelled(i) ? 'cancelled' : paidOf(i) > 0 ? 'partial' : 'no'}
@@ -368,8 +396,8 @@ export default function Billing() {
                         )}
                       </Stack>
                     </TableCell>
-                    <TableCell align="right" onClick={(e) => e.stopPropagation()}>
-                      <Stack direction="row" spacing={0.5} justifyContent="flex-end" alignItems="center">
+                    <TableCell align="right" sx={{ whiteSpace: 'nowrap' }} onClick={(e) => e.stopPropagation()}>
+                      <Stack direction="row" spacing={0.5} justifyContent="flex-end" alignItems="center" sx={{ whiteSpace: 'nowrap' }}>
                         <Tooltip title="Detail">
                           <IconButton size="small" onClick={() => setDetailId(i.id)}>
                             <VisibilityRoundedIcon fontSize="small" />
@@ -380,7 +408,7 @@ export default function Billing() {
                             size="small"
                             variant="outlined"
                             color="success"
-                            sx={{ borderRadius: 1, fontWeight: 650, fontSize: 12, textTransform: 'none', px: 1.25, py: 0.35 }}
+                            sx={{ borderRadius: 1, fontWeight: 650, fontSize: 12, textTransform: 'none', px: 1.25, py: 0.35, whiteSpace: 'nowrap' }}
                             onClick={() => setPayId(i.id)}
                           >
                             Bayar
@@ -467,11 +495,18 @@ export default function Billing() {
               helperText={`Sisa tagihan aktif: ${formatRupiah(sisaBayar)}`}
               inputProps={{ min: 1, max: sisaBayar }}
             />
+            <TextField
+              fullWidth
+              label="Catatan / Referensi"
+              placeholder="Contoh: Transfer BCA a.n. Toko Surya Kencana"
+              value={notes}
+              onChange={(e) => setNotes(e.target.value)}
+            />
           </Stack>
         </DialogContent>
         <DialogActions sx={{ p: 2, gap: 1 }}>
           <Button variant="outlined" color="inherit" disabled={saving} onClick={() => setPayId(null)}>Tutup</Button>
-          <Button variant="contained" disabled={saving} onClick={submitPay}>
+          <Button variant="contained" disabled={saving || sisaBayar <= 0} onClick={submitPay}>
             {saving ? 'Menyimpan…' : 'Simpan Pembayaran'}
           </Button>
         </DialogActions>
@@ -536,10 +571,12 @@ export default function Billing() {
                       <TableBody>
                         {paymentsOf(detailInvoice).map((p, idx) => (
                           <TableRow key={p.id || idx}>
-                            <TableCell sx={{ fontFamily: 'monospace', fontSize: 12 }}>{p.tanggal_bayar || p.created_at || '-'}</TableCell>
-                            <TableCell>{p.metode_pembayaran || '-'}</TableCell>
-                            <TableCell>{p.keterangan || '-'}</TableCell>
-                            <TableCell align="right" sx={{ fontWeight: 700, color: 'success.main' }}>
+                            <TableCell sx={{ fontFamily: 'monospace', fontSize: 12, whiteSpace: 'nowrap' }}>
+                              {String(p.tanggal_bayar || p.created_at || '-').slice(0, 10)}
+                            </TableCell>
+                            <TableCell>{p.metode_bayar || p.metode_pembayaran || '-'}</TableCell>
+                            <TableCell>{p.catatan || p.keterangan || '-'}</TableCell>
+                            <TableCell align="right" sx={{ fontWeight: 700, color: 'success.main', whiteSpace: 'nowrap' }}>
                               {formatRupiah(p.jumlah_bayar ?? p.nominal ?? 0)}
                             </TableCell>
                           </TableRow>

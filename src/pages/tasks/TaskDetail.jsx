@@ -51,6 +51,34 @@ const TYPE_META = {
   billing: { icon: PaymentsRoundedIcon,     color: 'info' },
 };
 
+function resolveTaskType(t) {
+  if (!t) return { key: 'order', label: 'Tugas' };
+  if (typeof t.jenis_tugas === 'object' && t.jenis_tugas !== null) {
+    const key = t.jenis_tugas.tipe_aktivitas || 'order';
+    const label = t.jenis_tugas.nama_tugas || t.jenis_tugas.nama || TASK_TYPE_LABEL[key] || key;
+    return { key, label };
+  }
+  const key = t.jenis_tugas || t.tipe || t.type || 'order';
+  return { key, label: TASK_TYPE_LABEL[key] || key };
+}
+
+function normTaskStatus(raw) {
+  const s = String(raw || '').toLowerCase().trim();
+  if (['in_progress', 'berlangsung', 'ongoing', 'proses'].includes(s)) return 'in_progress';
+  if (['pending', 'belum_mulai', 'belum mulai', 'baru', 'open'].includes(s)) return 'pending';
+  if (['done', 'selesai', 'completed'].includes(s)) return 'done';
+  if (['failed', 'gagal', 'cancelled', 'batal', 'dibatalkan'].includes(s)) return 'failed';
+  return s || 'pending';
+}
+
+function calcPaid(inv) {
+  if (inv.total_terbayar != null) return Number(inv.total_terbayar) || 0;
+  if (Array.isArray(inv.pembayaran)) {
+    return inv.pembayaran.reduce((acc, p) => acc + (Number(p.nominal_bayar ?? p.nominal) || 0), 0);
+  }
+  return 0;
+}
+
 function PageHeaderBack({ title, caption, onBack, right }) {
   return (
     <Stack direction="row" alignItems="center" spacing={1}>
@@ -69,17 +97,18 @@ function PageHeaderBack({ title, caption, onBack, right }) {
 export default function TaskDetail() {
   const { id } = useParams();
   const { user } = useAuth();
-  const { online, pendingItems, submitOrQueue } = useSync();
+  const { online, enqueue, pendingItems } = useSync();
   const { toast } = useToast();
   const navigate = useNavigate();
 
+  const today = todayISO();
   const salesId = user?.sales_id ?? user?.salesId;
 
   const [task, setTask] = useState(null);
   const [outlet, setOutlet] = useState(null);
   const [allTasks, setAllTasks] = useState([]);
-  const [outletInvoices, setOutletInvoices] = useState([]);
-  const [lastCk, setLastCk] = useState(null);
+  const [checkins, setCheckins] = useState([]);
+  const [invoices, setInvoices] = useState([]);
   const [loading, setLoading] = useState(true);
 
   const [checkInOpen, setCheckInOpen] = useState(false);
@@ -101,42 +130,26 @@ export default function TaskDetail() {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const taskRes = await apiRequest(`/v1/tugas/${id}`).catch(() => null);
-      const tData = taskRes?.data || taskRes;
-      setTask(tData || null);
+      const [taskRes, taskList, outletList, ckList, invList] = await Promise.all([
+        apiRequest(`/v1/tugas/${id}`).catch(() => null),
+        fetchReferenceList('tugas', salesId ? { sales_id: salesId } : {}).catch(() => []),
+        fetchReferenceList('outlet').catch(() => []),
+        fetchReferenceList('gps-monitoring', salesId ? { sales_id: salesId } : {}).catch(() => []),
+        fetchReferenceList('invoices').catch(() => []),
+      ]);
 
-      if (tData) {
-        const outId = tData.outlet_id ?? tData.outletId;
-        const [outletList, invList, taskList, gpsList] = await Promise.all([
-          fetchReferenceList('outlet').catch(() => []),
-          fetchReferenceList('invoices', outId ? { outlet_id: outId } : {}).catch(() => []),
-          fetchReferenceList('tugas', salesId ? { sales_id: salesId } : {}).catch(() => []),
-          fetchReferenceList('gps-monitoring', salesId ? { sales_id: salesId } : {}).catch(() => []),
-        ]);
+      const rawTask = taskRes?.data || taskRes || taskList.find((t) => String(t.id) === String(id)) || null;
+      setTask(rawTask);
+      setAllTasks(taskList);
+      setCheckins(ckList);
+      setInvoices(invList);
 
-        const foundOutlet =
-          tData.outlet ||
-          outletList.find((o) => String(o.id) === String(outId)) ||
-          null;
-        setOutlet(foundOutlet);
-
-        const unpaid = invList.filter(
-          (inv) =>
-            String(inv.outlet_id ?? inv.outletId) === String(outId) &&
-            (inv.status_pembayaran || inv.status) !== 'lunas'
-        );
-        setOutletInvoices(unpaid);
-        setAllTasks(taskList);
-
-        const today = todayISO();
-        const ck = [...gpsList]
-          .reverse()
-          .find(
-            (c) =>
-              String(c.outlet_id ?? c.outletId) === String(outId) &&
-              (c.tanggal || c.date || '').slice(0, 10) === today
-          );
-        setLastCk(ck || null);
+      if (rawTask) {
+        const outId = rawTask.outlet_id ?? rawTask.outletId;
+        const foundOut = rawTask.outlet || outletList.find((o) => String(o.id) === String(outId)) || null;
+        setOutlet(foundOut);
+      } else {
+        setOutlet(null);
       }
     } finally {
       setLoading(false);
@@ -155,15 +168,22 @@ export default function TaskDetail() {
     setPayErr('');
     setSubmitting(false);
     loadData();
-  }, [id, loadData]);
+  }, [loadData]);
+
+  const outletInvoices = useMemo(() => {
+    if (!task) return [];
+    const outId = task.outlet_id ?? task.outletId;
+    return invoices.filter((inv) => {
+      const invOut = inv.outlet_id ?? inv.outletId;
+      const st = String(inv.status_pembayaran || inv.status || '').toLowerCase();
+      return String(invOut) === String(outId) && ['belum_lunas', 'sebagian', 'unpaid', 'partial'].includes(st);
+    });
+  }, [invoices, task]);
 
   const selectedInvoice = useMemo(
     () => outletInvoices.find((inv) => String(inv.id) === String(selectedInvId)) || null,
     [outletInvoices, selectedInvId]
   );
-
-  const calcPaid = (inv) => Number(inv?.total_dibayar ?? inv?.paid_amount ?? 0);
-  const calcTotal = (inv) => Number(inv?.total_tagihan ?? inv?.grand_total ?? inv?.total ?? 0);
 
   useEffect(() => {
     if (!outletInvoices.length) {
@@ -180,26 +200,22 @@ export default function TaskDetail() {
     }
 
     if (targetInv) {
-      setPayMethod(targetInv.metode_pembayaran === 'transfer' ? 'Transfer Bank' : 'Tunai');
-      if (targetInv.metode_pembayaran === 'cicilan' && Array.isArray(targetInv.installments)) {
-        const nextInst = targetInv.installments.find((a) => a.status !== 'lunas');
-        setSelectedInstKe(nextInst ? String(nextInst.ke) : '');
-        setPayAmount(nextInst ? String(nextInst.nominal) : '0');
-      } else {
-        const sisa = Math.max(0, calcTotal(targetInv) - calcPaid(targetInv));
-        setSelectedInstKe('');
-        setPayAmount(String(sisa));
-      }
+      const m = String(targetInv.metode_pembayaran || targetInv.metodePembayaran || '').toLowerCase();
+      setPayMethod(m === 'transfer' ? 'Transfer Bank' : 'Tunai');
+      const totalInv = Number(targetInv.grand_total ?? targetInv.total_tagihan ?? targetInv.total) || 0;
+      const sisa = Math.max(0, totalInv - calcPaid(targetInv));
+      setSelectedInstKe('');
+      setPayAmount(String(sisa));
       setPayErr('');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [outletInvoices.length, selectedInvId]);
 
-  if (loading) {
+  if (loading && !task) {
     return (
       <Stack spacing={2}>
-        <PageHeaderBack title="Detail Tugas" caption="Memuat dari server..." onBack={() => navigate('/app/tasks')} />
-        <EmptyState message="Mengambil detail tugas dari server..." />
+        <PageHeaderBack title="Detail Tugas" caption="Memuat data tugas..." onBack={() => navigate('/app/tasks')} />
+        <EmptyState message="Mengambil detail kunjungan dari server..." />
       </Stack>
     );
   }
@@ -213,17 +229,26 @@ export default function TaskDetail() {
     );
   }
 
-  const taskType = task.jenis_tugas || task.tipe || task.type || 'order';
-  const taskDate = (task.tanggal || task.date || todayISO()).slice(0, 10);
-  const taskOutletId = task.outlet_id ?? task.outletId;
+  const { key: taskTypeKey, label: taskTypeLabel } = resolveTaskType(task);
+  const statusNorm = normTaskStatus(task.status_tugas ?? task.status);
+  const meta = TYPE_META[taskTypeKey] || TYPE_META.order;
+  const Icon = meta.icon;
+
+  const outId = task.outlet_id ?? task.outletId;
+  const taskDate = (task.tanggal_tugas || task.tanggal || task.date || today).slice(0, 10);
   const outletName = outlet?.nama_outlet || outlet?.nama || outlet?.name || 'Outlet tidak ditemukan';
   const outletAddr = outlet?.alamat || outlet?.address || '';
-  const outletOwner = outlet?.nama_pemilik || outlet?.owner || '-';
+  const outletOwner = outlet?.nama_pemilik || outlet?.pemilik || outlet?.owner || '-';
   const outletPhone = outlet?.telepon || outlet?.phone || '';
 
-  const meta = TYPE_META[taskType] || TYPE_META.order;
-  const Icon = meta.icon;
-  const today = todayISO();
+  const lastCk = [...checkins]
+    .reverse()
+    .find((c) => {
+      const cSales = c.sales_id ?? c.salesId;
+      const cOut = c.outlet_id ?? c.outletId;
+      const cDate = (c.recorded_at || c.waktu_rekam || c.tanggal || c.date || '').slice(0, 10);
+      return (!salesId || String(cSales) === String(salesId)) && String(cOut) === String(outId) && cDate === today;
+    });
 
   const queuedDisplay = (pendingItems || []).find(
     (q) => q.kind === 'display_photo' && String(q.payload?.task_id ?? q.payload?.taskId) === String(task.id)
@@ -235,12 +260,13 @@ export default function TaskDetail() {
   const nextTask = allTasks.find(
     (t) =>
       String(t.id) !== String(task.id) &&
-      (t.tanggal || t.date || '').slice(0, 10) === today &&
-      (t.status === 'pending' || t.status === 'in_progress') &&
+      (!salesId || String(t.sales_id ?? t.salesId) === String(salesId)) &&
+      (t.tanggal_tugas || t.tanggal || t.date || '').slice(0, 10) === today &&
+      ['pending', 'in_progress'].includes(normTaskStatus(t.status_tugas ?? t.status)) &&
       !(pendingItems || []).some((q) => String(q.payload?.task_id ?? q.payload?.taskId) === String(t.id))
   );
 
-  const openActivity = (path) => navigate(path, { state: { outletId: taskOutletId, taskId: task.id } });
+  const openActivity = (path) => navigate(path, { state: { outletId: outId, taskId: task.id } });
 
   const buildWatermarkedPhoto = (file, onSuccess) => {
     readFileAsDataURL(file, async (url, err) => {
@@ -250,11 +276,11 @@ export default function TaskDetail() {
       }
       setCamErr('');
       const capturedAt = nowStamp();
-      const coords = lastCk?.latitude
-        ? `${Number(lastCk.latitude).toFixed(5)}, ${Number(lastCk.longitude).toFixed(5)}`
-        : `${outlet?.latitude ?? outlet?.lat ?? '-'}, ${outlet?.longitude ?? outlet?.lng ?? '-'}`;
+      const lat = lastCk?.latitude ?? lastCk?.lat ?? outlet?.latitude ?? outlet?.lat ?? 0;
+      const lng = lastCk?.longitude ?? lastCk?.lng ?? outlet?.longitude ?? outlet?.lng ?? 0;
+      const coords = `${Number(lat).toFixed(5)}, ${Number(lng).toFixed(5)}`;
       const marked = await addWatermark(url, [
-        `Sales: ${user.name || user.nama}`,
+        `Sales: ${user?.name || user?.nama || '-'}`,
         `Outlet: ${outletName}`,
         `Waktu: ${capturedAt} WIB`,
         `GPS: ${coords}`,
@@ -286,36 +312,37 @@ export default function TaskDetail() {
     setSubmitting(true);
     const executedAt = nowStamp();
 
-    const payload = {
-      task_id: task.id,
-      sales_id: salesId,
-      outlet_id: taskOutletId,
-      status: 'done',
-      completed_at: executedAt,
-      photos,
-    };
+    if (!online) {
+      enqueue('display_photo', {
+        task_id: task.id,
+        sales_id: salesId,
+        outlet_id: outId,
+        tanggal: taskDate,
+        photos,
+        completedAt: executedAt,
+      });
+      toast(
+        `Mode Offline: ${photos.length} foto display disimpan ke antrean perangkat (${executedAt} WIB) dan akan otomatis tersinkron saat online.`,
+        'warning',
+        5500
+      );
+      setPhotos([]);
+      setSubmitting(false);
+      return;
+    }
 
     try {
-      const res = await submitOrQueue({
-        kind: 'display_photo',
-        endpoint: `/v1/tugas/${task.id}`,
+      await apiRequest(`/v1/tugas/${task.id}`, {
         method: 'PUT',
-        payload,
+        body: JSON.stringify({
+          status_tugas: 'done',
+          catatan: `${task.catatan ? `${task.catatan} • ` : ''}Selesai display (${photos.length} foto) pada ${executedAt} WIB`,
+        }),
       });
-
-      if (res?.queued) {
-        toast(
-          `Mode offline: ${photos.length} foto display disimpan ke antrean IndexedDB (${executedAt} WIB) dan akan tersinkron saat online.`,
-          'warning',
-          5500
-        );
-        setPhotos([]);
-      } else {
-        toast(`Tugas selesai — ${photos.length} foto display tersimpan (${executedAt} WIB).`, 'success');
-        await loadData();
-      }
+      toast(`Tugas selesai — ${photos.length} foto display tersimpan (${executedAt} WIB).`, 'success');
+      await loadData();
     } catch (err) {
-      toast(getServerErrorMessage(err, 'Gagal mengirim foto display ke server.'), 'error');
+      toast(getServerErrorMessage(err, 'Gagal menyelesaikan tugas display.'), 'error');
     } finally {
       setSubmitting(false);
     }
@@ -323,27 +350,17 @@ export default function TaskDetail() {
 
   const submitBillingCollection = async () => {
     if (!selectedInvoice || submitting || queuedBilling) return;
-    const isCicilan =
-      selectedInvoice.metode_pembayaran === 'cicilan' && Array.isArray(selectedInvoice.installments);
-    const sisaTagihan = Math.max(0, calcTotal(selectedInvoice) - calcPaid(selectedInvoice));
+    const totalInv = Number(selectedInvoice.grand_total ?? selectedInvoice.total_tagihan ?? selectedInvoice.total) || 0;
+    const sisaTagihan = Math.max(0, totalInv - calcPaid(selectedInvoice));
+    const nominalBayar = Number(payAmount) || 0;
 
-    let nominalBayar = Number(payAmount) || 0;
-    if (isCicilan) {
-      const inst = selectedInvoice.installments.find((a) => String(a.ke) === String(selectedInstKe));
-      if (!inst || inst.status === 'lunas') {
-        setPayErr('Pilih jadwal angsuran yang belum lunas.');
-        return;
-      }
-      nominalBayar = Number(inst.nominal) || 0;
-    } else {
-      if (nominalBayar <= 0) {
-        setPayErr('Nominal pembayaran yang diterima wajib lebih dari Rp 0.');
-        return;
-      }
-      if (nominalBayar > sisaTagihan) {
-        setPayErr(`Nominal tidak boleh melebihi sisa tagihan (${formatRupiah(sisaTagihan)}).`);
-        return;
-      }
+    if (nominalBayar <= 0) {
+      setPayErr('Nominal pembayaran yang diterima wajib lebih dari Rp 0.');
+      return;
+    }
+    if (nominalBayar > sisaTagihan) {
+      setPayErr(`Nominal tidak boleh melebihi sisa tagihan (${formatRupiah(sisaTagihan)}).`);
+      return;
     }
 
     setPayErr('');
@@ -351,44 +368,55 @@ export default function TaskDetail() {
     const executedAt = nowStamp();
     const invNo = selectedInvoice.nomor_invoice || selectedInvoice.no || `INV-${selectedInvoice.id}`;
 
-    const payload = {
-      task_id: task.id,
-      invoice_id: selectedInvoice.id,
-      sales_id: salesId,
-      outlet_id: taskOutletId,
-      tanggal_bayar: today,
-      metode_pembayaran: payMethod === 'Transfer Bank' ? 'transfer' : 'tunai',
-      jumlah_bayar: nominalBayar,
-      catatan: payNote.trim(),
-      bukti_pembayaran: payProof || null,
-    };
+    if (!online) {
+      enqueue('billing_collection', {
+        task_id: task.id,
+        invoice_id: selectedInvoice.id,
+        invoiceNo: invNo,
+        sales_id: salesId,
+        outlet_id: outId,
+        tanggal: taskDate,
+        metode_pembayaran: payMethod,
+        nominal_bayar: nominalBayar,
+        catatan: payNote.trim(),
+        proofPhoto: payProof,
+        completedAt: executedAt,
+      });
+      toast(
+        `Mode Offline: Transaksi penagihan ${invNo} (${formatRupiah(nominalBayar)}) disimpan ke antrean lokal (${executedAt} WIB).`,
+        'warning',
+        5500
+      );
+      setSubmitting(false);
+      return;
+    }
 
     try {
-      const res = await submitOrQueue({
-        kind: 'billing_collection',
-        endpoint: '/v1/pembayaran-invoice',
+      await apiRequest('/v1/pembayaran-invoice', {
         method: 'POST',
-        payload,
+        body: JSON.stringify({
+          invoice_id: selectedInvoice.id,
+          sales_id: salesId,
+          tanggal_bayar: today,
+          nominal_bayar: nominalBayar,
+          metode_pembayaran: payMethod.toLowerCase().includes('transfer') ? 'transfer' : 'tunai',
+          catatan: payNote.trim() || `Penagihan lapangan oleh ${user?.name || 'Sales'}`,
+          ...(payProof ? { bukti_pembayaran: payProof } : {}),
+        }),
       });
 
-      if (res?.queued) {
-        toast(
-          `Mode Offline: Transaksi penagihan ${invNo} (${formatRupiah(nominalBayar)}) disimpan ke IndexedDB (${executedAt} WIB).`,
-          'warning',
-          5500
-        );
-      } else {
-        await apiRequest(`/v1/tugas/${task.id}`, {
-          method: 'PUT',
-          body: JSON.stringify({ status: 'done', completed_at: executedAt }),
-        }).catch(() => {});
+      await apiRequest(`/v1/tugas/${task.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          status_tugas: 'done',
+        }),
+      });
 
-        toast(
-          `Pembayaran ${invNo} sebesar ${formatRupiah(nominalBayar)} tercatat — tugas penagihan Selesai.`,
-          'success'
-        );
-        await loadData();
-      }
+      toast(
+        `Pembayaran ${invNo} sebesar ${formatRupiah(nominalBayar)} tercatat — tugas penagihan otomatis Selesai.`,
+        'success'
+      );
+      await loadData();
     } catch (err) {
       toast(getServerErrorMessage(err, 'Gagal mencatat pembayaran tagihan.'), 'error');
     } finally {
@@ -396,11 +424,14 @@ export default function TaskDetail() {
     }
   };
 
+  const taskNote = task.catatan || task.note || '';
+  const taskPhotos = Array.isArray(task.foto_bukti) ? task.foto_bukti : Array.isArray(task.photos) ? task.photos : [];
+
   return (
     <Stack spacing={2}>
       <PageHeaderBack
         title={outletName}
-        caption={`${TASK_TYPE_LABEL[taskType] || 'Tugas'} • ${dateID(taskDate)}`}
+        caption={`${taskTypeLabel} • ${dateID(taskDate)}`}
         onBack={() => navigate('/app/tasks')}
         right={
           queuedDisplay || queuedBilling ? (
@@ -412,17 +443,18 @@ export default function TaskDetail() {
               sx={{ fontWeight: 700 }}
             />
           ) : (
-            <StatusChip kind="task" status={task.status} />
+            <StatusChip kind="task" status={statusNorm} />
           )
         }
       />
 
       {!online && (
         <Alert severity="warning" icon={<WifiOffRoundedIcon fontSize="small" />}>
-          Mode Offline aktif — hasil pengerjaan tugas akan disimpan ke IndexedDB beserta waktu pengerjaan asli dan dikirim otomatis saat sinyal kembali.
+          Mode Offline aktif — hasil pengerjaan tugas akan disimpan ke antrean lokal beserta waktu pengerjaan asli dan dikirim otomatis saat sinyal kembali.
         </Alert>
       )}
 
+      {/* ===== Kartu outlet ===== */}
       <Card elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
         <CardContent sx={{ p: 1.75, '&:last-child': { pb: 1.75 } }}>
           <Stack direction="row" spacing={1.25} alignItems="center">
@@ -456,15 +488,16 @@ export default function TaskDetail() {
         </CardContent>
       </Card>
 
-      {(task.catatan || task.note) && <Alert severity="info">Catatan tugas: {task.catatan || task.note}</Alert>}
+      {taskNote && <Alert severity="info">Catatan tugas: {taskNote}</Alert>}
 
-      {!outlet && (task.status === 'pending' || task.status === 'in_progress') && (
+      {!outlet && (statusNorm === 'pending' || statusNorm === 'in_progress') && (
         <Alert severity="error">
           Outlet tugas ini tidak ditemukan — check-in dan aktivitas tidak dapat dimulai.
         </Alert>
       )}
 
-      {task.status === 'pending' && outlet && (
+      {/* ===== PENDING: mulai kunjungan ===== */}
+      {statusNorm === 'pending' && outlet && (
         <Card elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
           <CardContent sx={{ p: 2, '&:last-child': { pb: 2 } }}>
             <Typography fontWeight={700} fontSize={14} sx={{ mb: 0.5 }}>Kunjungan Belum Dimulai</Typography>
@@ -486,7 +519,8 @@ export default function TaskDetail() {
         </Card>
       )}
 
-      {task.status === 'in_progress' && outlet && (
+      {/* ===== BERLANGSUNG: aktivitas sesuai jenis tugas ===== */}
+      {statusNorm === 'in_progress' && outlet && (
         <Card elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'primary.main' }}>
           <CardContent sx={{ p: 2, '&:last-child': { pb: 2 } }}>
             <Stack direction="row" spacing={1} alignItems="center" sx={{ mb: 0.5 }}>
@@ -495,11 +529,12 @@ export default function TaskDetail() {
             </Stack>
             {lastCk && (
               <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 1.5 }}>
-                Check-in tercatat {lastCk.waktu_checkin || lastCk.ts || '-'} WIB
+                Check-in tercatat {lastCk.recorded_at || lastCk.waktu_rekam || lastCk.ts || '-'} WIB — jarak {Math.round(Number(lastCk.jarak_meter ?? lastCk.distM ?? 0))} m dari outlet.
               </Typography>
             )}
 
-            {taskType === 'order' && (
+            {/* 1. ENTRY ORDER */}
+            {taskTypeKey === 'order' && (
               <>
                 <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
                   Catat pesanan produk untuk outlet ini — tugas otomatis selesai saat order tersimpan.
@@ -517,7 +552,8 @@ export default function TaskDetail() {
               </>
             )}
 
-            {taskType === 'audit' && (
+            {/* 2. AUDIT */}
+            {taskTypeKey === 'audit' && (
               <>
                 <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
                   Audit kondisi toko, stock-take, dan foto bukti — tugas otomatis selesai saat audit terkirim.
@@ -535,11 +571,14 @@ export default function TaskDetail() {
               </>
             )}
 
-            {taskType === 'display' && (
+            {/* 3. FOTO DISPLAY */}
+            {taskTypeKey === 'display' && (
               queuedDisplay ? (
-                <Alert severity="warning" icon={<CloudSyncRoundedIcon fontSize="small" />}>
-                  <b>Tersimpan di Antrean Offline!</b> Foto display telah dikunci di IndexedDB dan akan terkirim otomatis saat perangkat kembali Online.
-                </Alert>
+                <Stack spacing={1.5}>
+                  <Alert severity="warning" icon={<CloudSyncRoundedIcon fontSize="small" />}>
+                    <b>Tersimpan di Antrean Offline!</b> {queuedDisplay.payload?.photos?.length || 0} foto display telah dikunci dengan timestamp asli pengerjaan <b>{queuedDisplay.payload?.completedAt} WIB</b> dan akan terkirim otomatis saat perangkat kembali Online.
+                  </Alert>
+                </Stack>
               ) : (
                 <>
                   <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>
@@ -605,16 +644,17 @@ export default function TaskDetail() {
                     disabled={!photos.length || submitting}
                     onClick={finishDisplay}
                   >
-                    {online ? 'Selesai & Kirim Foto Display' : 'Simpan Foto Display ke Antrean Offline'}
+                    {submitting ? 'Menyimpan...' : online ? 'Selesai & Kirim Foto Display' : 'Simpan Foto Display ke Antrean Offline'}
                   </Button>
                 </>
               )
             )}
 
-            {taskType === 'billing' && (
+            {/* 4. PENAGIHAN / BILLING */}
+            {taskTypeKey === 'billing' && (
               queuedBilling ? (
                 <Alert severity="warning" icon={<CloudSyncRoundedIcon fontSize="small" />}>
-                  <b>Transaksi Penagihan di Antrean Offline!</b> Pembayaran telah disimpan di IndexedDB dan akan menyelesaikan tugas secara otomatis begitu koneksi pulih.
+                  <b>Transaksi Penagihan di Antrean Offline!</b> Pembayaran <b>{queuedBilling.payload?.invoiceNo}</b> sebesar <b>{formatRupiah(queuedBilling.payload?.nominal_bayar || 0)}</b> telah dicatat pada <b>{queuedBilling.payload?.completedAt} WIB</b>.
                 </Alert>
               ) : outletInvoices.length === 0 ? (
                 <Alert severity="warning">
@@ -623,7 +663,7 @@ export default function TaskDetail() {
               ) : (
                 <Stack spacing={1.5}>
                   <Typography variant="body2" color="text.secondary">
-                    Catat penerimaan pembayaran tagihan outlet di bawah ini — status tugas otomatis berubah menjadi <b>Selesai</b> saat transaksi tersimpan.
+                    Catat penerimaan pembayaran tagihan outlet di bawah ini — status tugas otomatis berubah menjadi <b>Selesai</b> saat transaksi penagihan tersimpan.
                   </Typography>
 
                   <TextField
@@ -635,7 +675,8 @@ export default function TaskDetail() {
                     fullWidth
                   >
                     {outletInvoices.map((inv) => {
-                      const sisa = Math.max(0, calcTotal(inv) - calcPaid(inv));
+                      const tot = Number(inv.grand_total ?? inv.total_tagihan ?? inv.total) || 0;
+                      const sisa = Math.max(0, tot - calcPaid(inv));
                       return (
                         <MenuItem key={inv.id} value={String(inv.id)}>
                           {inv.nomor_invoice || inv.no || `INV-${inv.id}`} — Sisa {formatRupiah(sisa)}
@@ -644,34 +685,39 @@ export default function TaskDetail() {
                     })}
                   </TextField>
 
-                  {selectedInvoice && (
-                    <Box
-                      sx={{
-                        p: 1.25,
-                        borderRadius: 1.5,
-                        bgcolor: 'action.hover',
-                        border: '1px solid',
-                        borderColor: 'divider',
-                      }}
-                    >
-                      <Stack direction="row" justifyContent="space-between">
-                        <Typography variant="caption" color="text.secondary">Total Invoice</Typography>
-                        <Typography variant="caption" fontWeight={700}>{formatRupiah(calcTotal(selectedInvoice))}</Typography>
-                      </Stack>
-                      <Stack direction="row" justifyContent="space-between">
-                        <Typography variant="caption" color="text.secondary">Sudah Dibayar</Typography>
-                        <Typography variant="caption" fontWeight={700} color="success.main">
-                          {formatRupiah(calcPaid(selectedInvoice))}
-                        </Typography>
-                      </Stack>
-                      <Stack direction="row" justifyContent="space-between">
-                        <Typography variant="caption" color="text.secondary">Sisa Tagihan</Typography>
-                        <Typography variant="caption" fontWeight={800} color="error.main">
-                          {formatRupiah(Math.max(0, calcTotal(selectedInvoice) - calcPaid(selectedInvoice)))}
-                        </Typography>
-                      </Stack>
-                    </Box>
-                  )}
+                  {selectedInvoice && (() => {
+                    const tot = Number(selectedInvoice.grand_total ?? selectedInvoice.total_tagihan ?? selectedInvoice.total) || 0;
+                    const paid = calcPaid(selectedInvoice);
+                    const sisa = Math.max(0, tot - paid);
+                    return (
+                      <Box
+                        sx={{
+                          p: 1.25,
+                          borderRadius: 1.5,
+                          bgcolor: 'action.hover',
+                          border: '1px solid',
+                          borderColor: 'divider',
+                        }}
+                      >
+                        <Stack direction="row" justifyContent="space-between">
+                          <Typography variant="caption" color="text.secondary">Total Invoice</Typography>
+                          <Typography variant="caption" fontWeight={700}>{formatRupiah(tot)}</Typography>
+                        </Stack>
+                        <Stack direction="row" justifyContent="space-between">
+                          <Typography variant="caption" color="text.secondary">Sudah Dibayar</Typography>
+                          <Typography variant="caption" fontWeight={700} color="success.main">
+                            {formatRupiah(paid)}
+                          </Typography>
+                        </Stack>
+                        <Stack direction="row" justifyContent="space-between">
+                          <Typography variant="caption" color="text.secondary">Sisa Tagihan</Typography>
+                          <Typography variant="caption" fontWeight={800} color="error.main">
+                            {formatRupiah(sisa)}
+                          </Typography>
+                        </Stack>
+                      </Box>
+                    );
+                  })()}
 
                   <TextField
                     size="small"
@@ -769,7 +815,7 @@ export default function TaskDetail() {
                     onClick={submitBillingCollection}
                     sx={{ borderRadius: 2 }}
                   >
-                    {online ? 'Simpan Pembayaran & Selesaikan Tugas' : 'Simpan Penagihan ke Antrean Offline'}
+                    {submitting ? 'Menyimpan...' : online ? 'Simpan Pembayaran & Selesaikan Tugas' : 'Simpan Penagihan ke Antrean Offline'}
                   </Button>
                 </Stack>
               )
@@ -778,7 +824,8 @@ export default function TaskDetail() {
         </Card>
       )}
 
-      {task.status === 'done' && (
+      {/* ===== SELESAI ===== */}
+      {statusNorm === 'done' && (
         <Card elevation={0} sx={{ borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
           <CardContent sx={{ p: 2, '&:last-child': { pb: 2 } }}>
             <Stack alignItems="center" spacing={0.75} sx={{ py: 1 }}>
@@ -787,9 +834,27 @@ export default function TaskDetail() {
               </Avatar>
               <Typography variant="h6" fontWeight={800}>Tugas Selesai</Typography>
               <Typography variant="caption" color="text.secondary">
-                Diselesaikan {task.completed_at || task.completedAt || '-'} WIB
+                Diselesaikan {task.waktu_selesai || task.updated_at || task.completedAt || '-'} WIB
               </Typography>
             </Stack>
+            {taskPhotos.length > 0 && (
+              <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 1, mt: 1.5 }}>
+                {taskPhotos.map((ph, i) => (
+                  <Box
+                    key={i}
+                    sx={{
+                      aspectRatio: '1',
+                      borderRadius: 2,
+                      overflow: 'hidden',
+                      border: '1px solid',
+                      borderColor: 'divider',
+                    }}
+                  >
+                    <Box component="img" src={ph} sx={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                  </Box>
+                ))}
+              </Box>
+            )}
             <Stack direction="row" spacing={1} sx={{ mt: 2 }}>
               <Button fullWidth variant="outlined" onClick={() => navigate('/app/tasks')} sx={{ borderRadius: 2 }}>
                 Daftar Tugas
@@ -810,14 +875,16 @@ export default function TaskDetail() {
         </Card>
       )}
 
-      {(task.status === 'failed' || task.status === 'cancelled') && (
-        <Alert severity={task.status === 'failed' ? 'error' : 'warning'}>
-          {task.status === 'failed'
-            ? 'Tugas ini tidak selesai di hari penugasan dan otomatis ditandai Gagal.'
+      {/* ===== GAGAL / DIBATALKAN ===== */}
+      {(statusNorm === 'failed' || statusNorm === 'cancelled') && (
+        <Alert severity={statusNorm === 'failed' ? 'error' : 'warning'}>
+          {statusNorm === 'failed'
+            ? 'Tugas ini tidak selesai di hari penugasan dan otomatis ditandai Gagal — tidak dapat dikerjakan lagi.'
             : 'Tugas ini telah dibatalkan — tidak dapat dikerjakan lagi.'}
         </Alert>
       )}
 
+      {/* Dialog Check-In — membawa task: status otomatis menjadi Berlangsung */}
       <CheckInDialog
         open={checkInOpen}
         onClose={() => {

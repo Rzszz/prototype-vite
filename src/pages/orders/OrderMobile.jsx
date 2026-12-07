@@ -53,6 +53,23 @@ const FILTERS = [
 const QTY_ZERO_ERR = 'Jumlah pesanan tidak valid. Kuantitas minimal adalah 1.';
 const DISC_RANGE_ERR = 'Diskon harus bernilai antara 0% hingga 100%.';
 
+function normMetodeKey(val) {
+  const s = String(val || '').toLowerCase().trim();
+  if (s.includes('transfer')) return 'transfer';
+  if (s.includes('termin') || s.includes('kredit') || s.includes('tempo')) return 'termin';
+  if (s.includes('cicil')) return 'cicilan';
+  if (s.includes('konsinyasi')) return 'konsinyasi';
+  return 'tunai';
+}
+
+function isRecordActive(status) {
+  if (status === undefined || status === null || status === '') return true;
+  if (typeof status === 'boolean') return status;
+  if (typeof status === 'number') return status === 1;
+  const s = String(status).toLowerCase().trim();
+  return ['active', 'aktif', '1', 'true', 'ya'].includes(s);
+}
+
 function getUomOptions(p) {
   if (!p) return [];
   const masterUnit = (p.satuan || 'pcs').toLowerCase();
@@ -185,22 +202,24 @@ export default function OrderMobile() {
   const [productsData, setProductsData] = useState([]);
   const [banksData, setBanksData] = useState([]);
   const [visitsData, setVisitsData] = useState([]);
+  const [gudangData, setGudangData] = useState([]);
   const [loading, setLoading] = useState(true);
 
   const initOutletId = location.state?.outlet_id ?? location.state?.outletId;
+  const initTaskId = location.state?.task_id ?? location.state?.taskId;
   const [filter, setFilter] = useState('all');
   const [draft, setDraft] = useState(() => (
     initOutletId
-      ? { step: 'items', outletId: initOutletId, items: [] }
+      ? { step: 'items', outletId: initOutletId, taskId: initTaskId || null, items: [] }
       : null
   ));
   const [outletSearch, setOutletSearch] = useState('');
   const [productSearch, setProductSearch] = useState('');
   const [unitPrefs, setUnitPrefs] = useState({});
   const [note, setNote] = useState('');
-  const [metode, setMetode] = useState('tunai');
+  const [metode, setMetode] = useState(() => ORDER_PAYMENT_METHODS[0]?.value || 'tunai');
   const [bankId, setBankId] = useState('');
-  const [terminHari, setTerminHari] = useState('14');
+  const [terminHari, setTerminHari] = useState(() => String(ORDER_TERMIN_DAYS[0] || '14'));
   const [submitting, setSubmitting] = useState(false);
   const [successOrder, setSuccessOrder] = useState(null);
   const [detailId, setDetailId] = useState(null);
@@ -208,18 +227,20 @@ export default function OrderMobile() {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [ordList, outList, prodList, bankList, visitList] = await Promise.all([
-        fetchReferenceList('pesanan').catch(() => []),
-        fetchReferenceList('outlets').catch(() => []),
+      const [ordList, outList, prodList, bankList, visitList, gdgList] = await Promise.all([
+        fetchReferenceList('orders').catch(() => []),
+        fetchReferenceList('outlet').catch(() => []),
         fetchReferenceList('produk').catch(() => []),
-        fetchReferenceList('banks').catch(() => []),
-        fetchReferenceList('rute_kunjungan').catch(() => []),
+        fetchReferenceList('bank').catch(() => []),
+        fetchReferenceList('rute-kunjungan').catch(() => []),
+        fetchReferenceList('gudang').catch(() => []),
       ]);
       setOrdersData(ordList);
       setOutletsData(outList);
       setProductsData(prodList);
       setBanksData(bankList);
       setVisitsData(visitList);
+      setGudangData(gdgList);
     } catch (err) {
       toast(getServerErrorMessage(err, 'Gagal memuat data order dari server.'), 'error');
     } finally {
@@ -244,12 +265,14 @@ export default function OrderMobile() {
     : null;
 
   const products = productsData
-    .filter((p) => (p.status || 'active') === 'active')
+    .filter((p) => isRecordActive(p.status))
     .map((p) => ({
       ...p,
+      nama: p.nama_produk || p.nama || '-',
       stok: getProductTotalStock(p),
       kategori: p.kategori?.nama_kategori || (typeof p.kategori === 'string' ? p.kategori : '-'),
       satuan: p.satuan_dasar?.kode_satuan || p.satuan || 'pcs',
+      satuan_id: p.satuan_dasar_id || p.satuan_dasar?.id || p.satuan_id || 1,
     }));
 
   const prodFiltered = products.filter((p) => {
@@ -257,16 +280,21 @@ export default function OrderMobile() {
     return !q || (p.nama || '').toLowerCase().includes(q) || (p.sku || '').toLowerCase().includes(q);
   });
 
-  const outlets = outletsData.filter((o) => {
-    const q = outletSearch.trim().toLowerCase();
-    return (o.status || 'active') === 'active' && (!q || (o.nama || '').toLowerCase().includes(q) || (o.alamat || '').toLowerCase().includes(q));
-  });
+  const outlets = outletsData
+    .map((o) => ({ ...o, nama: o.nama_outlet || o.nama || '-' }))
+    .filter((o) => {
+      const q = outletSearch.trim().toLowerCase();
+      return isRecordActive(o.status) && (!q || (o.nama || '').toLowerCase().includes(q) || (o.alamat || '').toLowerCase().includes(q));
+    });
 
-  const banks = banksData.filter(
-    (b) =>
-      (b.status || 'active') === 'active' &&
-      (!b.kategori || b.kategori === 'perusahaan' || b.kategori === 'Rekening Perusahaan')
-  );
+  const banks = banksData
+    .map((b) => ({
+      ...b,
+      nama: b.nama_bank || b.nama || '-',
+      noRekening: b.nomor_rekening || b.no_rekening || b.noRekening || '-',
+      atasNama: b.atas_nama || b.atasNama || '',
+    }))
+    .filter((b) => isRecordActive(b.status));
 
   const findDraftItem = (pid) => (draft?.items || []).find((i) => String(i.productId) === String(pid)) || null;
 
@@ -313,7 +341,10 @@ export default function OrderMobile() {
 
   const ckOutlets = new Set(
     visitsData
-      .filter((c) => String(c.sales_id) === String(user?.sales_id) && c.tanggal === todayISO())
+      .filter((c) => {
+        const cDate = (c.tanggal_rute || c.tanggal || '').slice(0, 10);
+        return String(c.sales_id) === String(user?.sales_id) && cDate === todayISO();
+      })
       .map((c) => String(c.outlet_id))
   );
 
@@ -321,12 +352,15 @@ export default function OrderMobile() {
     .filter((o) => String(o.sales_id) === String(user?.sales_id))
     .slice()
     .reverse();
-  const orderList = filter === 'all' ? myOrders : myOrders.filter((o) => o.status === filter);
-  const outletName = (id) => outletsData.find((o) => String(o.id) === String(id))?.nama || '-';
+  const orderList = filter === 'all' ? myOrders : myOrders.filter((o) => (o.status_order || o.status) === filter);
+  const outletName = (id) => {
+    const found = outletsData.find((o) => String(o.id) === String(id));
+    return found?.nama_outlet || found?.nama || '-';
+  };
 
   const getOrderItemCount = (o) => {
-    if (Array.isArray(o.items)) return o.items.length;
     if (Array.isArray(o.details)) return o.details.length;
+    if (Array.isArray(o.items)) return o.items.length;
     return Number(o.items_count) || 0;
   };
 
@@ -394,10 +428,69 @@ export default function OrderMobile() {
     });
   };
 
+  const metodeKey = normMetodeKey(metode);
+
+  const resolveGudangId = () => {
+    if (user?.gudang_id) return Number(user.gudang_id);
+    if (outlet?.gudang_id) return Number(outlet.gudang_id);
+    const activeGdg = gudangData.find((g) => isRecordActive(g.status)) || gudangData[0];
+    if (activeGdg?.id) return Number(activeGdg.id);
+    const firstProdWithStock = productsData.find((p) => Array.isArray(p?.stok_gudang) && p.stok_gudang.length > 0);
+    if (firstProdWithStock?.stok_gudang?.[0]?.gudang_id) {
+      return Number(firstProdWithStock.stok_gudang[0].gudang_id);
+    }
+    return 1;
+  };
+
+  const buildUniqueOrderNumber = (extraOffset = 0) => {
+    const t = todayISO();
+    const ymd = t.replace(/-/g, '');
+    const kodeSales = user?.sales_id ? `SAL-${String(user.sales_id).padStart(3, '0')}` : 'SFA';
+    const prefix = `ORD-${ymd}-${kodeSales}-`;
+
+    const existingNums = new Set(
+      (ordersData || [])
+        .map((o) => String(o.nomor_order || o.nomor_pesanan || o.no_order || '').trim())
+        .filter(Boolean)
+    );
+
+    let maxSeq = 0;
+    existingNums.forEach((no) => {
+      if (no.startsWith(prefix)) {
+        const tail = no.slice(prefix.length).split('-')[0];
+        const n = parseInt(tail, 10);
+        if (!Number.isNaN(n) && n > maxSeq) maxSeq = n;
+      }
+    });
+
+    const maxId = (ordersData || []).reduce((m, o) => Math.max(m, Number(o.id) || 0), 0);
+    let candidateSeq = Math.max(maxSeq, maxId) + 1 + extraOffset;
+    let candidate = `${prefix}${String(candidateSeq).padStart(3, '0')}`;
+
+    while (existingNums.has(candidate)) {
+      candidateSeq += 1;
+      candidate = `${prefix}${String(candidateSeq).padStart(3, '0')}`;
+    }
+
+    if (extraOffset > 0) {
+      const suffix = Date.now().toString(36).slice(-3).toUpperCase();
+      candidate = `${candidate}-${suffix}`;
+    }
+
+    return candidate;
+  };
+
+  const isDuplicateOrderNoError = (err) => {
+    const msg = String(err?.message || '').toLowerCase();
+    const errs = err?.errors || err?.data?.errors || {};
+    if (Array.isArray(errs?.nomor_order) && errs.nomor_order.length > 0) return true;
+    return msg.includes('nomor order') && (msg.includes('taken') || msg.includes('sudah'));
+  };
+
   const submitOrder = async () => {
     if (submitting || draftSummary.hasError || !draftSummary.validItemCount) return;
 
-    const items = (draft?.items || [])
+    const details = (draft?.items || [])
       .map((i) => {
         const p = products.find((x) => String(x.id) === String(i.productId));
         if (!p) return null;
@@ -405,58 +498,72 @@ export default function OrderMobile() {
         if (calc.qtyError || calc.discError || calc.validQty < 1) return null;
         return {
           produk_id: Number(p.id),
+          satuan_id: Number(p.satuan_id || 1),
           sku: p.sku,
           nama_produk: p.nama,
           satuan: calc.uom.value,
+          kuantitas: calc.validQty,
           qty: calc.validQty,
+          jumlah: calc.validQty,
           pcs_per_unit: calc.uom.pcsPerUnit,
           base_qty: calc.baseQty,
           harga_satuan: calc.uom.price,
+          harga_unit: calc.uom.price,
+          harga: calc.uom.price,
           diskon_persen: calc.validDisc,
+          diskon: calc.validDisc,
           diskon_nominal: calc.discAmount,
           subtotal: calc.line,
         };
       })
       .filter(Boolean);
 
-    if (items.length === 0) {
+    if (details.length === 0) {
       toast('Produk pesanan sudah tidak tersedia atau belum valid — periksa kembali pesanan.', 'warning');
       return;
     }
 
-    if (metode === 'transfer' && !bankId) {
+    if (metodeKey === 'transfer' && !bankId) {
       toast('Pilih rekening bank tujuan untuk pembayaran transfer.', 'warning');
       return;
     }
 
     setSubmitting(true);
 
-    const grossSubtotal = items.reduce((s, x) => s + (x.harga_satuan * x.qty), 0);
-    const discTotal = items.reduce((s, x) => s + (x.diskon_nominal || 0), 0);
-    const subtotal = items.reduce((s, x) => s + x.subtotal, 0);
+    const grossSubtotal = details.reduce((s, x) => s + (x.harga_satuan * x.kuantitas), 0);
+    const discTotal = details.reduce((s, x) => s + (x.diskon_nominal || 0), 0);
+    const subtotal = details.reduce((s, x) => s + x.subtotal, 0);
     const tax = Math.round(subtotal * TAX_RATE);
     const total = subtotal + tax;
+    const gudangId = resolveGudangId();
 
-    const orderPayload = {
+    const makePayload = (nomorOrder) => ({
+      nomor_order: nomorOrder,
+      no_order: nomorOrder,
+      tanggal_order: todayISO(),
       tanggal: todayISO(),
       sales_id: Number(user.sales_id),
       outlet_id: Number(draft.outletId),
-      items,
+      gudang_id: gudangId,
+      details,
+      items: details,
       gross_subtotal: grossSubtotal,
       diskon_total: discTotal,
       subtotal,
       tax_rate: TAX_RATE,
       pajak: tax,
+      grand_total: total,
       total,
+      status_order: 'submitted',
       status: 'submitted',
-      metode_pembayaran: metode,
-      bank_id: metode === 'transfer' ? Number(bankId) : null,
-      termin_hari: metode === 'termin' ? Number(terminHari) : null,
-      catatan: note.trim(),
-    };
+      metode_pembayaran: metodeKey,
+      bank_id: metodeKey === 'transfer' ? Number(bankId) : null,
+      termin_hari: metodeKey === 'termin' ? Number(terminHari) : null,
+      catatan: note.trim() || null,
+    });
 
     if (!online) {
-      enqueue('order', orderPayload);
+      enqueue('order', makePayload(buildUniqueOrderNumber(0)));
       toast('Anda sedang offline. Order disimpan sementara di perangkat dan akan dikirim otomatis saat koneksi pulih — tanpa input ulang.', 'warning', 5500);
       setDraft(null);
       setNote('');
@@ -465,11 +572,36 @@ export default function OrderMobile() {
     }
 
     try {
-      const res = await apiRequest('/v1/pesanan', {
-        method: 'POST',
-        body: JSON.stringify(orderPayload),
-      });
-      const created = res?.data ?? res;
+      let created = null;
+      let lastErr = null;
+
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const orderPayload = makePayload(buildUniqueOrderNumber(attempt));
+        try {
+          const res = await apiRequest('/v1/orders', {
+            method: 'POST',
+            body: JSON.stringify(orderPayload),
+          });
+          created = res?.data ?? res;
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (!isDuplicateOrderNoError(err) || attempt === 3) {
+            throw err;
+          }
+        }
+      }
+
+      if (lastErr) throw lastErr;
+
+      if (draft?.taskId) {
+        await apiRequest(`/v1/tugas/${draft.taskId}`, {
+          method: 'PUT',
+          body: JSON.stringify({ status_tugas: 'done' }),
+        }).catch(() => {});
+      }
+
       await loadData();
       setDraft(null);
       setNote('');
@@ -525,15 +657,19 @@ export default function OrderMobile() {
           >
             <CardContent sx={{ p: 1.25, '&:last-child': { pb: 1.25 } }}>
               <Stack direction="row" justifyContent="space-between" alignItems="center">
-                <Typography fontFamily="monospace" fontWeight={700} fontSize={10.5} noWrap>{o.nomor_pesanan || o.no_order}</Typography>
-                <StatusChip kind="order" status={o.status} />
+                <Typography fontFamily="monospace" fontWeight={700} fontSize={10.5} noWrap>
+                  {o.nomor_order || o.nomor_pesanan || o.no_order}
+                </Typography>
+                <StatusChip kind="order" status={o.status_order || o.status} />
               </Stack>
               <Typography variant="caption" color="text.secondary" display="block" noWrap sx={{ fontSize: 9.5 }}>
-                {o.outlet?.nama || outletName(o.outlet_id)} • {getOrderItemCount(o)} produk • {o.tanggal}
+                {o.outlet?.nama_outlet || o.outlet?.nama || outletName(o.outlet_id)} • {getOrderItemCount(o)} produk • {o.tanggal_order || o.tanggal}
               </Typography>
               <Stack direction="row" justifyContent="space-between" sx={{ mt: 0.5 }}>
                 <Typography variant="caption" color="text.secondary" sx={{ fontSize: 10 }}>Total</Typography>
-                <Typography variant="body2" fontWeight={700} sx={{ whiteSpace: 'nowrap', fontSize: 11 }}>{formatRupiah(o.total)}</Typography>
+                <Typography variant="body2" fontWeight={700} sx={{ whiteSpace: 'nowrap', fontSize: 11 }}>
+                  {formatRupiah(o.grand_total ?? o.total ?? 0)}
+                </Typography>
               </Stack>
             </CardContent>
           </Card>
@@ -560,10 +696,12 @@ export default function OrderMobile() {
                 <CheckCircleRoundedIcon sx={{ fontSize: 24, color: 'common.white' }} />
               </Avatar>
               <Typography fontFamily="monospace" fontWeight={800} fontSize={16}>
-                {successOrder?.nomor_pesanan || successOrder?.no_order}
+                {successOrder?.nomor_order || successOrder?.nomor_pesanan || successOrder?.no_order}
               </Typography>
               <StatusChip kind="order" status="submitted" />
-              <Typography variant="body2" sx={{ fontSize: 11 }}>Total: <b>{formatRupiah(successOrder?.total || 0)}</b></Typography>
+              <Typography variant="body2" sx={{ fontSize: 11 }}>
+                Total: <b>{formatRupiah(successOrder?.grand_total ?? successOrder?.total ?? 0)}</b>
+              </Typography>
               <Typography variant="caption" color="text.secondary" align="center" sx={{ fontSize: 10 }}>
                 Status <b>Diajukan</b> — menunggu persetujuan Supervisor. Draft bukti pesanan dapat
                 diteruskan ke Modul Quotation.
@@ -638,6 +776,8 @@ export default function OrderMobile() {
       return <Box sx={{ py: 6, textAlign: 'center' }}><CircularProgress size={26} /></Box>;
     }
 
+    const currentOutletName = outlet?.nama_outlet || outlet?.nama || '-';
+
     return (
       <Stack spacing={1.25} sx={{ pb: 7 }}>
         <StepHeader title="Pilih Produk" onBack={() => setDraft({ step: 'outlet', items: [] })} step={1} />
@@ -649,7 +789,7 @@ export default function OrderMobile() {
                 <StorefrontRoundedIcon fontSize="small" />
               </Avatar>
               <Box sx={{ minWidth: 0 }}>
-                <Typography fontWeight={700} fontSize={13} noWrap>{outlet?.nama}</Typography>
+                <Typography fontWeight={700} fontSize={13} noWrap>{currentOutletName}</Typography>
                 <Typography variant="caption" color="text.secondary" noWrap display="block" sx={{ fontSize: 9.5 }}>{outlet?.alamat}</Typography>
               </Box>
             </Stack>
@@ -848,7 +988,7 @@ export default function OrderMobile() {
 
       <Card elevation={0} sx={{ borderRadius: 1, border: '1px solid', borderColor: 'divider' }}>
         <CardContent sx={{ p: 1.25, '&:last-child': { pb: 1.25 } }}>
-          <Typography fontWeight={700} fontSize={13}>{outlet?.nama}</Typography>
+          <Typography fontWeight={700} fontSize={13}>{outlet?.nama_outlet || outlet?.nama}</Typography>
           <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 0.75, fontSize: 9.5 }}>
             {outlet?.alamat}
           </Typography>
@@ -943,7 +1083,7 @@ export default function OrderMobile() {
               ))}
             </TextField>
 
-            {metode === 'transfer' &&
+            {metodeKey === 'transfer' &&
               (banks.length ? (
                 <TextField
                   select
@@ -952,7 +1092,9 @@ export default function OrderMobile() {
                   onChange={(e) => setBankId(e.target.value)}
                   helperText="Rekening resmi perusahaan untuk transfer pelanggan."
                   size="small"
-                  MenuProps={{ PaperProps: { sx: { maxHeight: 250 } } }}
+                  SelectProps={{
+                    MenuProps: { PaperProps: { sx: { maxHeight: 250 } } },
+                  }}
                 >
                   {banks.map((b) => (
                     <MenuItem key={b.id} value={String(b.id)}>
@@ -961,7 +1103,7 @@ export default function OrderMobile() {
                           {b.nama}
                         </Typography>
                         <Typography variant="caption" color="text.secondary" sx={{ fontSize: 10 }}>
-                          {b.no_rekening} {b.atas_nama ? `— a.n. ${b.atas_nama}` : ''}
+                          {b.noRekening} {b.atasNama ? `— a.n. ${b.atasNama}` : ''}
                         </Typography>
                       </Box>
                     </MenuItem>
@@ -973,7 +1115,7 @@ export default function OrderMobile() {
                 </Alert>
               ))}
 
-            {metode === 'termin' && (
+            {metodeKey === 'termin' && (
               <TextField
                 select
                 label="Jatuh Tempo (Termin) *"
@@ -989,13 +1131,13 @@ export default function OrderMobile() {
               </TextField>
             )}
 
-            {metode === 'cicilan' && (
+            {metodeKey === 'cicilan' && (
               <Alert severity="info" sx={{ fontSize: 11 }}>
                 Metode Cicilan: rincian kesepakatan cicilan dapat dicantumkan pada catatan pesanan.
               </Alert>
             )}
 
-            {metode === 'konsinyasi' && (
+            {metodeKey === 'konsinyasi' && (
               <Alert severity="info" sx={{ fontSize: 11 }}>
                 Metode Konsinyasi: barang titipan — penagihan dilakukan berkala mengikuti hasil stock-take audit.
               </Alert>

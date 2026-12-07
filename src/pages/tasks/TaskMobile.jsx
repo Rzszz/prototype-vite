@@ -31,9 +31,28 @@ const TYPE_META = {
   billing: { icon: PaymentsRoundedIcon,     color: 'info' },
 };
 
+function resolveTaskType(t) {
+  if (typeof t.jenis_tugas === 'object' && t.jenis_tugas !== null) {
+    const key = t.jenis_tugas.tipe_aktivitas || 'order';
+    const label = t.jenis_tugas.nama_tugas || t.jenis_tugas.nama || TASK_TYPE_LABEL[key] || key;
+    return { key, label };
+  }
+  const key = t.jenis_tugas || t.tipe || t.type || 'order';
+  return { key, label: TASK_TYPE_LABEL[key] || key };
+}
+
+function normTaskStatus(raw) {
+  const s = String(raw || '').toLowerCase().trim();
+  if (['in_progress', 'berlangsung', 'ongoing', 'proses'].includes(s)) return 'in_progress';
+  if (['pending', 'belum_mulai', 'belum mulai', 'baru', 'open'].includes(s)) return 'pending';
+  if (['done', 'selesai', 'completed'].includes(s)) return 'done';
+  if (['failed', 'gagal', 'cancelled', 'batal', 'dibatalkan'].includes(s)) return 'failed';
+  return s || 'pending';
+}
+
 function TaskCard({ t, outlet, isQueuedOffline, onOpen }) {
-  const jenis = t.jenis_tugas || t.tipe || t.type || 'order';
-  const meta = TYPE_META[jenis] || TYPE_META.order;
+  const { key, label } = resolveTaskType(t);
+  const meta = TYPE_META[key] || TYPE_META.order;
   const Icon = meta.icon;
   const outletName = outlet.nama_outlet || outlet.nama || outlet.name || '-';
   const outletAddr = outlet.alamat || outlet.address || '';
@@ -70,11 +89,11 @@ function TaskCard({ t, outlet, isQueuedOffline, onOpen }) {
                 sx={{ height: 20, fontSize: 10, fontWeight: 700 }}
               />
             ) : (
-              <StatusChip kind="task" status={t.status} />
+              <StatusChip kind="task" status={normTaskStatus(t.status_tugas ?? t.status)} />
             )}
           </Stack>
           <Typography variant="caption" color="text.secondary" noWrap display="block" sx={{ fontSize: 9.5 }}>
-            {TASK_TYPE_LABEL[jenis] || jenis} • {outletAddr}
+            {label} • {outletAddr}
           </Typography>
           {(t.catatan || t.note) && (
             <Stack direction="row" spacing={0.5} alignItems="center" sx={{ mt: 0.2 }}>
@@ -145,7 +164,7 @@ export default function TaskMobile() {
     () =>
       tasks.filter((t) => {
         const tSales = t.sales_id ?? t.salesId;
-        const tDate = (t.tanggal || t.date || '').slice(0, 10);
+        const tDate = (t.tanggal_tugas || t.tanggal || t.date || '').slice(0, 10);
         return (!salesId || String(tSales) === String(salesId)) && tDate === today;
       }),
     [tasks, salesId, today]
@@ -160,9 +179,9 @@ export default function TaskMobile() {
     return ids;
   }, [pendingItems]);
 
-  const openTasks = mine.filter((t) => ['pending', 'in_progress'].includes(t.status));
-  const doneTasks = mine.filter((t) => t.status === 'done');
-  const closedTasks = mine.filter((t) => ['failed', 'cancelled'].includes(t.status));
+  const openTasks = mine.filter((t) => ['pending', 'in_progress'].includes(normTaskStatus(t.status_tugas ?? t.status)));
+  const doneTasks = mine.filter((t) => normTaskStatus(t.status_tugas ?? t.status) === 'done');
+  const closedTasks = mine.filter((t) => normTaskStatus(t.status_tugas ?? t.status) === 'failed');
   const doneCount = doneTasks.length;
   const pct = mine.length ? Math.round((doneCount / mine.length) * 100) : 0;
   const outletOf = (id) => outlets.find((o) => String(o.id) === String(id)) || {};

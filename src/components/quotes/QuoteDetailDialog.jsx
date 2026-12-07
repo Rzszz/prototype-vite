@@ -40,6 +40,7 @@ export default function QuoteDetailDialog({
   quoteId,
   quote: propQuote,
   onClose,
+  onChanged,
   canApproveDiscount = false,
 }) {
   const { toast } = useToast();
@@ -85,11 +86,40 @@ export default function QuoteDetailDialog({
       ? quote.items
       : [];
 
-  const statusRaw = String(quote?.status_quotation || quote?.status || 'draft').toLowerCase();
-  const validUntil = String(quote?.berlaku_sampai || quote?.valid_until || '').slice(0, 10);
+  const getDiscPct = (it) => {
+    if (it.diskon_persen != null && Number(it.diskon_persen) > 0) {
+      return Number(it.diskon_persen);
+    }
+    if (it.disc != null && Number(it.disc) > 0) {
+      return Number(it.disc);
+    }
+    const qty = Number(it.kuantitas ?? it.qty ?? 0);
+    const harga = Number(it.harga_satuan ?? 0);
+    const bruto = qty * harga;
+    const discNominal = Number(it.diskon ?? 0);
+    if (bruto > 0 && discNominal > 0) {
+      return Math.round((discNominal / bruto) * 10000) / 100;
+    }
+    return 0;
+  };
+
+  const statusRaw = String(quote?.status || quote?.status_quotation || 'draft').toLowerCase();
+  const validUntil = String(quote?.masa_berlaku || quote?.berlaku_sampai || quote?.valid_until || '').slice(0, 10);
   const isExpired = Boolean(validUntil) && validUntil < todayISO();
-  const maxDisc = items.reduce((m, i) => Math.max(m, Number(i.diskon_persen ?? i.disc) || 0), 0);
+  const maxDisc = items.reduce((m, i) => Math.max(m, getDiscPct(i)), 0);
   const overLimit = maxDisc > QUOTE_DISCOUNT_LIMIT;
+
+  const itemsSubtotal = items.reduce((sum, it) => {
+    const qty = Number(it.kuantitas ?? it.qty ?? 0);
+    const harga = Number(it.harga_satuan ?? 0);
+    const diskon = Number(it.diskon ?? 0);
+    const rowSub = it.subtotal != null ? Number(it.subtotal) : Math.max(0, qty * harga - diskon);
+    return sum + rowSub;
+  }, 0);
+
+  const dppValue = Number(quote?.total_dpp ?? quote?.subtotal ?? itemsSubtotal);
+  const ppnValue = Number(quote?.nominal_ppn ?? quote?.pajak ?? 0);
+  const grandTotalValue = Number(quote?.grand_total ?? quote?.total ?? (dppValue + ppnValue));
 
   const targetName =
     quote?.outlet?.nama_outlet ||
@@ -103,12 +133,13 @@ export default function QuoteDetailDialog({
     if (!quote?.id) return;
     setSubmitting(true);
     try {
-      const res = await apiRequest(`/v1/quotations/${quote.id}`, {
-        method: 'PUT',
-        body: JSON.stringify({ status_quotation: 'approved' }),
+      const res = await apiRequest(`/v1/quotations/${quote.id}/approval`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: 'approved' }),
       });
       toast(res?.message || 'Quotation disetujui oleh Supervisor.', 'success');
       await fetchDetail();
+      onChanged?.();
     } catch (err) {
       toast(err?.message || 'Gagal menyetujui quotation.', 'error');
     } finally {
@@ -124,13 +155,14 @@ export default function QuoteDetailDialog({
     }
     setSubmitting(true);
     try {
-      const res = await apiRequest(`/v1/quotations/${quote.id}`, {
-        method: 'PUT',
-        body: JSON.stringify({ status_quotation: 'rejected', catatan: v }),
+      const res = await apiRequest(`/v1/quotations/${quote.id}/approval`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: 'rejected', catatan_penolakan: v }),
       });
       toast(res?.message || 'Quotation ditolak.', 'warning');
       setRejectOpen(false);
       await fetchDetail();
+      onChanged?.();
     } catch (err) {
       toast(err?.message || 'Gagal menolak quotation.', 'error');
     } finally {
@@ -166,6 +198,12 @@ export default function QuoteDetailDialog({
                 <Alert severity="warning" sx={{ mb: 2.5, borderRadius: 1.5 }}>
                   Menunggu persetujuan <strong>Supervisor</strong> sebelum diajukan ke pelanggan.
                   {overLimit ? ` Diskon ${maxDisc}% melebihi batas wewenang ${QUOTE_DISCOUNT_LIMIT}%.` : ''}
+                </Alert>
+              )}
+
+              {statusRaw === 'rejected' && quote.catatan_penolakan && (
+                <Alert severity="error" sx={{ mb: 2.5, borderRadius: 1.5 }}>
+                  <strong>Alasan Penolakan:</strong> {quote.catatan_penolakan}
                 </Alert>
               )}
 
@@ -207,7 +245,7 @@ export default function QuoteDetailDialog({
                       </TableCell>
                       <TableCell align="right">{it.kuantitas ?? it.qty ?? 0} {it.satuan?.kode_satuan || it.satuan || 'pcs'}</TableCell>
                       <TableCell align="right">{formatRupiah(it.harga_satuan ?? 0)}</TableCell>
-                      <TableCell align="center">{it.diskon_persen ?? 0}%</TableCell>
+                      <TableCell align="center">{getDiscPct(it)}%</TableCell>
                       <TableCell align="right" sx={{ fontWeight: 700 }}>{formatRupiah(it.subtotal ?? 0)}</TableCell>
                     </TableRow>
                   ))}
@@ -217,15 +255,15 @@ export default function QuoteDetailDialog({
               <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(3, 1fr)' }, gap: 1.5, p: 2, borderRadius: 1, bgcolor: 'action.hover', border: '1px solid', borderColor: 'divider' }}>
                 <Box>
                   <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 700, display: 'block' }}>SUBTOTAL (DPP)</Typography>
-                  <Typography variant="body1" sx={{ fontWeight: 700 }}>{formatRupiah(quote.total_dpp ?? quote.subtotal ?? 0)}</Typography>
+                  <Typography variant="body1" sx={{ fontWeight: 700 }}>{formatRupiah(dppValue)}</Typography>
                 </Box>
                 <Box>
                   <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 700, display: 'block' }}>PPN</Typography>
-                  <Typography variant="body1" sx={{ fontWeight: 700 }}>{formatRupiah(quote.nominal_ppn ?? quote.pajak ?? 0)}</Typography>
+                  <Typography variant="body1" sx={{ fontWeight: 700 }}>{formatRupiah(ppnValue)}</Typography>
                 </Box>
                 <Box>
                   <Typography variant="caption" sx={{ color: 'primary.main', fontWeight: 800, display: 'block' }}>TOTAL PENAWARAN</Typography>
-                  <Typography variant="subtitle1" sx={{ fontWeight: 850, color: 'primary.main' }}>{formatRupiah(quote.grand_total ?? quote.total ?? 0)}</Typography>
+                  <Typography variant="subtitle1" sx={{ fontWeight: 850, color: 'primary.main' }}>{formatRupiah(grandTotalValue)}</Typography>
                 </Box>
               </Box>
             </>
@@ -255,7 +293,7 @@ export default function QuoteDetailDialog({
           <TextField
             label="Alasan Penolakan"
             value={reason}
-            onChange={(e) => setReason(e.target.value)}
+            onChange={(e) => { setReason(e.target.value); setReasonErr(''); }}
             multiline
             rows={3}
             fullWidth

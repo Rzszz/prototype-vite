@@ -18,6 +18,7 @@ import {
 } from '@mui/material';
 import CheckCircleRoundedIcon from '@mui/icons-material/CheckCircleRounded';
 import CancelRoundedIcon from '@mui/icons-material/CancelRounded';
+import BlockRoundedIcon from '@mui/icons-material/BlockRounded';
 import AutorenewRoundedIcon from '@mui/icons-material/AutorenewRounded';
 import LocalShippingRoundedIcon from '@mui/icons-material/LocalShippingRounded';
 import DoneAllRoundedIcon from '@mui/icons-material/DoneAllRounded';
@@ -50,6 +51,7 @@ export default function OrderDetailDialog({
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [rejectOpen, setRejectOpen] = useState(false);
+  const [cancelOpen, setCancelOpen] = useState(false);
   const [reason, setReason] = useState('');
   const [reasonErr, setReasonErr] = useState('');
 
@@ -70,6 +72,7 @@ export default function OrderDetailDialog({
 
   useEffect(() => {
     setRejectOpen(false);
+    setCancelOpen(false);
     setReason('');
     setReasonErr('');
     if (open && activeId) {
@@ -93,12 +96,26 @@ export default function OrderDetailDialog({
       ? order.items
       : [];
 
+  const getDiscPct = (it) => {
+    if (it.diskon_persen != null && Number(it.diskon_persen) > 0) {
+      return Number(it.diskon_persen);
+    }
+    const qty = Number(it.kuantitas ?? it.qty ?? 0);
+    const harga = Number(it.harga_satuan ?? 0);
+    const bruto = qty * harga;
+    const discNominal = Number(it.diskon ?? 0);
+    if (bruto > 0 && discNominal > 0) {
+      return Math.round((discNominal / bruto) * 10000) / 100;
+    }
+    return 0;
+  };
+
   const updateOrderStatus = async (endpointOrPut, payload = {}, successMsg = 'Status order diperbarui.') => {
     if (!order?.id) return;
     setSubmitting(true);
     try {
       const res = await apiRequest(endpointOrPut.url, {
-        method: endpointOrPut.method || 'PUT',
+        method: endpointOrPut.method || 'POST',
         body: JSON.stringify(payload),
       });
       toast(res?.message || successMsg, 'success');
@@ -125,9 +142,9 @@ export default function OrderDetailDialog({
     }
     setSubmitting(true);
     try {
-      const res = await apiRequest(`/v1/orders/${order.id}`, {
-        method: 'PUT',
-        body: JSON.stringify({ status_order: 'rejected', catatan: v }),
+      const res = await apiRequest(`/v1/orders/${order.id}/reject`, {
+        method: 'POST',
+        body: JSON.stringify({ alasan_penolakan: v }),
       });
       toast(res?.message || 'Order ditolak.', 'warning');
       setRejectOpen(false);
@@ -139,12 +156,33 @@ export default function OrderDetailDialog({
     }
   };
 
+  const confirmCancelOrder = async () => {
+    if (!order?.id) return;
+    setSubmitting(true);
+    try {
+      const res = await apiRequest(`/v1/orders/${order.id}/cancel`, {
+        method: 'POST',
+      });
+      toast(res?.message || 'Order dibatalkan.', 'warning');
+      setCancelOpen(false);
+      await fetchDetail();
+    } catch (err) {
+      toast(err?.message || 'Gagal membatalkan order.', 'error');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const advance = (to) =>
     updateOrderStatus(
-      { url: `/v1/orders/${order.id}`, method: 'PUT' },
+      { url: `/v1/orders/${order.id}/status`, method: 'PATCH' },
       { status_order: to },
       `Status order berhasil diperbarui ke ${to}.`
     );
+
+  const invPaid =
+    order?.invoice?.status_pembayaran === 'paid' ||
+    (Number(order?.invoice?.grand_total || 0) > 0 && Number(order?.invoice?.sisa_tagihan ?? 1) <= 0);
 
   return (
     <>
@@ -170,6 +208,12 @@ export default function OrderDetailDialog({
                 </Alert>
               )}
 
+              {statusRaw === 'rejected' && order.alasan_penolakan && (
+                <Alert severity="error" sx={{ mb: 2.5, borderRadius: 1.5 }}>
+                  <strong>Alasan Penolakan:</strong> {order.alasan_penolakan}
+                </Alert>
+              )}
+
               <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' }, columnGap: 3, rowGap: 0.5, mb: 3 }}>
                 <KV label="Nomor Order" value={order.nomor_order || order.nomor_pesanan || '-'} />
                 <KV label="Status Pesanan" value={<StatusChip kind="order" status={isSubmitted ? 'submitted' : statusRaw} />} />
@@ -177,7 +221,16 @@ export default function OrderDetailDialog({
                 <KV label="Sales Penanggung Jawab" value={order.sales?.nama || '-'} />
                 <KV label="Outlet Tujuan" value={order.outlet?.nama_outlet || order.outlet?.nama || '-'} />
                 <KV label="Syarat Pembayaran" value={String(order.metode_pembayaran || 'tunai').toUpperCase()} />
-                <KV label="Status Tagihan" value={order.invoice?.status_pembayaran === 'paid' ? 'LUNAS' : 'MENUNGGU PEMBAYARAN (BILLING)'} />
+                <KV
+                  label="Status Tagihan"
+                  value={
+                    !order.invoice
+                      ? 'BELUM TERBIT INVOICE'
+                      : invPaid
+                        ? 'LUNAS'
+                        : 'MENUNGGU PEMBAYARAN (BILLING)'
+                  }
+                />
                 <KV label="Nomor Invoice" value={order.invoice?.nomor_invoice || 'Belum Terbit'} />
               </Box>
 
@@ -210,7 +263,7 @@ export default function OrderDetailDialog({
                         {it.kuantitas ?? it.qty ?? 0} {it.satuan?.kode_satuan || it.satuan || 'pcs'}
                       </TableCell>
                       <TableCell align="right">{formatRupiah(it.harga_satuan ?? 0)}</TableCell>
-                      <TableCell align="center">{it.diskon_persen ?? 0}%</TableCell>
+                      <TableCell align="center">{getDiscPct(it)}%</TableCell>
                       <TableCell align="right" sx={{ fontWeight: 700 }}>{formatRupiah(it.subtotal ?? 0)}</TableCell>
                     </TableRow>
                   ))}
@@ -239,6 +292,11 @@ export default function OrderDetailDialog({
           <Button variant="outlined" color="inherit" disabled={submitting} onClick={onClose} sx={{ borderRadius: 1 }}>
             Tutup
           </Button>
+          {canApprove && (isSubmitted || isApproved) && (
+            <Button color="error" variant="outlined" disabled={submitting} onClick={() => setCancelOpen(true)} startIcon={<BlockRoundedIcon />} sx={{ borderRadius: 1 }}>
+              Batalkan Order
+            </Button>
+          )}
           {canApprove && isSubmitted && (
             <>
               <Button color="error" variant="outlined" disabled={submitting} onClick={() => setRejectOpen(true)} startIcon={<CancelRoundedIcon />} sx={{ borderRadius: 1 }}>
@@ -273,7 +331,7 @@ export default function OrderDetailDialog({
           <TextField
             label="Alasan Penolakan"
             value={reason}
-            onChange={(e) => setReason(e.target.value)}
+            onChange={(e) => { setReason(e.target.value); setReasonErr(''); }}
             multiline
             rows={3}
             fullWidth
@@ -286,6 +344,21 @@ export default function OrderDetailDialog({
           <Button disabled={submitting} onClick={() => setRejectOpen(false)}>Batal</Button>
           <Button variant="contained" color="error" disabled={submitting} onClick={submitReject}>
             {submitting ? 'Menolak…' : 'Tolak Order'}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog open={cancelOpen} onClose={() => !submitting && setCancelOpen(false)} maxWidth="xs" fullWidth PaperProps={{ sx: { borderRadius: 1.5 } }}>
+        <DialogTitle sx={{ fontWeight: 800 }}>Batalkan Sales Order?</DialogTitle>
+        <DialogContent dividers sx={{ p: 2.5 }}>
+          <Typography variant="body2">
+            Yakin ingin membatalkan order <strong>{order?.nomor_order || order?.nomor_pesanan}</strong>? Stok barang akan dikembalikan ke gudang apabila order sudah disetujui.
+          </Typography>
+        </DialogContent>
+        <DialogActions sx={{ p: 2, justifyContent: 'flex-end' }}>
+          <Button disabled={submitting} onClick={() => setCancelOpen(false)}>Batal</Button>
+          <Button variant="contained" color="error" disabled={submitting} onClick={confirmCancelOrder}>
+            {submitting ? 'Membatalkan…' : 'Ya, Batalkan'}
           </Button>
         </DialogActions>
       </Dialog>

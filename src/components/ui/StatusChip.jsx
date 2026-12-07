@@ -34,10 +34,13 @@ const MAPS = {
     active:   { label: 'Aktif',    bg: '#f0fdf4', color: '#15803d', border: '#bbf7d0' },
     inactive: { label: 'Nonaktif', bg: '#f8fafc', color: '#64748b', border: '#cbd5e1' },
   },
-  paid: {
+    paid: {
     no:          { label: 'Belum Bayar', bg: '#f8fafc', color: '#475569', border: '#cbd5e1' },
+    unpaid:      { label: 'Belum Bayar', bg: '#f8fafc', color: '#475569', border: '#cbd5e1' },
     partial:     { label: 'Belum Lunas', bg: '#fffbeb', color: '#b45309', border: '#fde68a' },
     yes:         { label: 'Lunas',       bg: '#f0fdf4', color: '#15803d', border: '#bbf7d0' },
+    paid:        { label: 'Lunas',       bg: '#f0fdf4', color: '#15803d', border: '#bbf7d0' },
+    lunas:       { label: 'Lunas',       bg: '#f0fdf4', color: '#15803d', border: '#bbf7d0' },
     cancelled:   { label: 'Dibatalkan',  bg: '#f1f5f9', color: '#64748b', border: '#e2e8f0' },
     overdue:     { label: 'Jatuh Tempo', bg: '#fef2f2', color: '#b91c1c', border: '#fecaca' },
   },

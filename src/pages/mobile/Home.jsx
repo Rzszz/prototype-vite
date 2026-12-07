@@ -41,6 +41,30 @@ const HOME_REFS = [
   { path: '/app/billing', label: 'Billing Pelanggan', desc: 'Tagihan & piutang area', icon: PaymentsRoundedIcon,   color: 'error' },
 ];
 
+function getTaskLabel(t) {
+  if (!t) return 'Kunjungan';
+  if (typeof t.jenis_tugas === 'object' && t.jenis_tugas !== null) {
+    return (
+      t.jenis_tugas.nama_tugas ||
+      t.jenis_tugas.nama ||
+      TASK_TYPE_LABEL[t.jenis_tugas.tipe_aktivitas] ||
+      t.jenis_tugas.tipe_aktivitas ||
+      'Kunjungan'
+    );
+  }
+  const key = t.jenis_tugas || t.tipe || t.type;
+  return TASK_TYPE_LABEL[key] || key || 'Kunjungan';
+}
+
+function normTaskStatus(raw) {
+  const s = String(raw || '').toLowerCase().trim();
+  if (['in_progress', 'berlangsung', 'ongoing', 'proses'].includes(s)) return 'in_progress';
+  if (['pending', 'belum_mulai', 'belum mulai', 'baru', 'open'].includes(s)) return 'pending';
+  if (['done', 'selesai', 'completed'].includes(s)) return 'done';
+  if (['failed', 'gagal', 'cancelled', 'batal', 'dibatalkan'].includes(s)) return 'failed';
+  return s || 'pending';
+}
+
 export default function Home() {
   const { user } = useAuth();
   const { online, pendingCount } = useSync();
@@ -80,7 +104,7 @@ export default function Home() {
     () =>
       allTasks.filter((t) => {
         const tSales = t.sales_id ?? t.salesId;
-        const tDate = (t.tanggal || t.date || '').slice(0, 10);
+        const tDate = (t.tanggal_tugas || t.tanggal || t.date || '').slice(0, 10);
         return (!salesId || String(tSales) === String(salesId)) && tDate === today;
       }),
     [allTasks, salesId, today]
@@ -94,16 +118,30 @@ export default function Home() {
     [allOrders, salesId]
   );
 
-  const doneCount = tasks.filter((t) => t.status === 'done').length;
+  const doneCount = tasks.filter((t) => normTaskStatus(t.status_tugas ?? t.status) === 'done').length;
   const pct = tasks.length ? Math.round((doneCount / tasks.length) * 100) : 0;
-  const lastNotif = [...notifs.filter((n) => String(n.user_id) === String(user?.id))].pop();
+
+  const serverNotif = [...notifs.filter((n) => String(n.user_id) === String(user?.id))].pop();
+  const bannerNotif = serverNotif
+    ? {
+        title: serverNotif.judul || serverNotif.title,
+        body: serverNotif.pesan || serverNotif.body,
+      }
+    : tasks.length > 0
+      ? {
+          title: 'Pengingat Jadwal (07:00 WIB)',
+          body: `Anda memiliki ${tasks.length} kunjungan toko hari ini. Jangan lupa persiapkan katalog Anda!`,
+        }
+      : null;
 
   const outletOf = (id) => outlets.find((o) => String(o.id) === String(id)) || {};
   const outletLabel = (obj) => obj.nama_outlet || obj.nama || obj.name || '-';
   const outletAddr = (obj) => obj.alamat || obj.address || '';
 
   const nextTask =
-    tasks.find((t) => t.status === 'in_progress') || tasks.find((t) => t.status === 'pending');
+    tasks.find((t) => normTaskStatus(t.status_tugas ?? t.status) === 'in_progress') ||
+    tasks.find((t) => normTaskStatus(t.status_tugas ?? t.status) === 'pending');
+  const isNextInProgress = nextTask && normTaskStatus(nextTask.status_tugas ?? nextTask.status) === 'in_progress';
 
   return (
     <Stack spacing={1.5}>
@@ -116,10 +154,10 @@ export default function Home() {
           ? (pendingCount > 0
             ? `${pendingCount} data menunggu sinkronisasi — akan terkirim otomatis.`
             : 'Sinkronisasi berhasil — data tugas hari ini sudah terbaru.')
-          : 'Mode offline aktif — transaksi tersimpan lokal di IndexedDB dan tersinkron otomatis saat koneksi pulih.'}
+          : 'Mode offline aktif — transaksi tersimpan lokal dan tersinkron otomatis saat koneksi pulih.'}
       </Alert>
 
-      {lastNotif && (
+      {bannerNotif && (
         <Box
           onClick={() => navigate('/app/notifications')}
           sx={{
@@ -127,10 +165,10 @@ export default function Home() {
             borderRadius: 2, p: 1.5, display: 'flex', gap: 1, alignItems: 'flex-start', cursor: 'pointer',
           }}
         >
-          <NotificationsActiveRoundedIcon sx={{ fontSize: 18 }} />
+          <NotificationsActiveRoundedIcon sx={{ fontSize: 18, mt: 0.2 }} />
           <Box sx={{ minWidth: 0 }}>
-            <Typography variant="body2" fontWeight={700} sx={{ fontSize: 12.5 }}>{lastNotif.judul}</Typography>
-            <Typography variant="caption" sx={{ opacity: 0.9, fontSize: 10.5 }}>{lastNotif.pesan}</Typography>
+            <Typography variant="body2" fontWeight={700} sx={{ fontSize: 12.5 }}>{bannerNotif.title}</Typography>
+            <Typography variant="caption" sx={{ opacity: 0.9, fontSize: 10.5 }}>{bannerNotif.body}</Typography>
           </Box>
         </Box>
       )}
@@ -158,13 +196,13 @@ export default function Home() {
           {nextTask ? (
             <Box sx={{ mt: 1.5, p: 1.25, borderRadius: 1.5, bgcolor: 'action.hover' }}>
               <Typography variant="caption" color="text.secondary" fontWeight={700} sx={{ fontSize: 10.5 }}>
-                {nextTask.status === 'in_progress' ? 'Lanjutkan kunjungan' : 'Kunjungan berikutnya'}
+                {isNextInProgress ? 'Lanjutkan kunjungan' : 'Kunjungan berikutnya'}
               </Typography>
               <Typography fontWeight={700} noWrap sx={{ fontSize: 12.5 }}>
                 {outletLabel(nextTask.outlet || outletOf(nextTask.outlet_id ?? nextTask.outletId))}
               </Typography>
               <Typography variant="caption" color="text.secondary" noWrap display="block" sx={{ fontSize: 10 }}>
-                {TASK_TYPE_LABEL[nextTask.jenis_tugas || nextTask.tipe || nextTask.type] || nextTask.jenis_tugas || 'Kunjungan'} • {outletAddr(nextTask.outlet || outletOf(nextTask.outlet_id ?? nextTask.outletId))}
+                {getTaskLabel(nextTask)} • {outletAddr(nextTask.outlet || outletOf(nextTask.outlet_id ?? nextTask.outletId))}
               </Typography>
               <Button
                 fullWidth variant="contained" size="small"
@@ -172,7 +210,7 @@ export default function Home() {
                 onClick={() => navigate(`/app/tasks/${nextTask.id}`)}
                 sx={{ mt: 1, borderRadius: 1.5, fontSize: 11.5, fontWeight: 700, px: 1, py: 0.75 }}
               >
-                {nextTask.status === 'in_progress' ? 'Lanjutkan' : 'Mulai Kunjungan'}
+                {isNextInProgress ? 'Lanjutkan' : 'Mulai Kunjungan'}
               </Button>
             </Box>
           ) : tasks.length ? (
@@ -229,7 +267,6 @@ export default function Home() {
       </Stack>
       {tasks.length ? tasks.slice(0, 3).map((t) => {
         const out = t.outlet || outletOf(t.outlet_id ?? t.outletId);
-        const jenis = t.jenis_tugas || t.tipe || t.type;
         return (
           <Card key={t.id} elevation={0} onClick={() => navigate(`/app/tasks/${t.id}`)}
             sx={{ cursor: 'pointer', borderRadius: 1.5, border: '1px solid', borderColor: 'divider' }}>
@@ -237,10 +274,10 @@ export default function Home() {
               <Box sx={{ minWidth: 0 }}>
                 <Typography fontWeight={700} fontSize={12.5} noWrap>{outletLabel(out)}</Typography>
                 <Typography variant="caption" color="text.secondary" noWrap sx={{ fontSize: 10 }}>
-                  {TASK_TYPE_LABEL[jenis] || jenis} • {outletAddr(out)}
+                  {getTaskLabel(t)} • {outletAddr(out)}
                 </Typography>
               </Box>
-              <StatusChip kind="task" status={t.status} />
+              <StatusChip kind="task" status={normTaskStatus(t.status_tugas ?? t.status)} />
             </CardContent>
           </Card>
         );

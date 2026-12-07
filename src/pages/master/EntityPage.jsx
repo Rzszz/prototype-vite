@@ -69,10 +69,22 @@ const MAX_LOGO_BYTES = 2 * 1024 * 1024;
 function resolveOptions(f, refMap) {
   if (f.options) return f.options;
   if (!f.optionsFrom) return [];
-  const { table, label = 'nama', onlyActive = false } = f.optionsFrom;
+  const {
+    table,
+    label = 'nama',
+    valueField = 'id',
+    labelField,
+    labelFn,
+    filterFn,
+    onlyActive = false,
+  } = f.optionsFrom;
   let list = refMap[table] || [];
   if (onlyActive) list = list.filter((r) => !r.status || r.status === 'active');
-  return list.map((r) => ({ v: r.id, l: r[label] ?? r.nama }));
+  if (filterFn) list = list.filter(filterFn);
+  return list.map((r) => ({
+    v: r[valueField] ?? r.id,
+    l: labelFn ? labelFn(r) : (r[labelField || label] ?? r.nama),
+  }));
 }
 
 function suggestCode(rows, prefix) {
@@ -718,10 +730,17 @@ function EntityPageInner({ slug }) {
         cur != null &&
         !opts.some((o) => String(o.v) === String(cur))
       ) {
-        const rec = (refMap[f.optionsFrom.table] || []).find((x) => String(x.id) === String(cur));
-        if (rec) {
-          opts = [{ v: cur, l: `${rec.nama || cur}${rec.status && rec.status !== 'active' ? ' (Nonaktif)' : ''}` }, ...opts];
-        }
+        const valKey = f.optionsFrom.valueField || 'id';
+        const rec = (refMap[f.optionsFrom.table] || []).find((x) => String(x[valKey]) === String(cur));
+        opts = [
+          {
+            v: cur,
+            l: rec
+              ? `${rec.nama || cur}${rec.status && rec.status !== 'active' ? ' (Nonaktif)' : ''}`
+              : String(cur),
+          },
+          ...opts,
+        ];
       }
 
       return (

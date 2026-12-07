@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useLocation, useSearchParams } from 'react-router-dom';
 import Alert from '@mui/material/Alert';
 import Avatar from '@mui/material/Avatar';
@@ -43,9 +43,6 @@ import {
   CHECK_OPTIONS,
   auditScore,
   buildChecklistSnapshot,
-  findSubmittedAudit,
-  getActiveAuditTemplate,
-  getOutletProductRefStock,
   getOutletStockHealth,
   formatStockMovement,
 } from '../../utils/auditUtils';
@@ -57,7 +54,7 @@ import { fetchReferenceList } from '../../hooks/useApiResource';
 const FILTERS_AUDIT = [
   { v: 'all', l: 'Semua' },
   { v: 'pending', l: 'Belum Terselesaikan' },
-  { v: 'done', l: 'Selesai' },
+  { v: 'submitted', l: 'Selesai' },
 ];
 
 const FILTERS_PROSPECT = [
@@ -68,7 +65,21 @@ const FILTERS_PROSPECT = [
   { v: 'Hot Lead', l: 'Hot Lead' },
 ];
 
+const DEFAULT_QUESTIONS = [
+  { id: 'q1', label: 'Kebersihan & kerapian rak display produk', type: 'scale_3', required: true, weight: 1 },
+  { id: 'q2', label: 'Ketersediaan & pemasangan materi promosi (POSM)', type: 'scale_3', required: true, weight: 1 },
+  { id: 'q3', label: 'Penempatan produk di area strategis (eye-level)', type: 'scale_3', required: true, weight: 1 },
+  { id: 'q4', label: 'Kondisi kemasan & tanggal kedaluwarsa (FEFO)', type: 'scale_3', required: true, weight: 1 },
+];
+
 const scoreColor = (s) => (s >= 75 ? 'success' : s >= 50 ? 'warning' : 'error');
+
+function isRecordActive(status) {
+  if (status === undefined || status === null || status === '') return true;
+  if (typeof status === 'boolean') return status;
+  if (typeof status === 'number') return status === 1;
+  return ['active', 'aktif', '1', 'true', 'ya'].includes(String(status).toLowerCase().trim());
+}
 
 function PageHeaderBack({ title, caption, onBack, right }) {
   return (
@@ -106,103 +117,44 @@ function SubmitBar({ ready, actionLabel, statusText, onClick, loading }) {
 }
 
 const emptyLeadForm = (defaultAreaId = '', defaultCatId = '') => ({
-  nama: '',
-  pemilik: '',
-  telepon: '',
-  alamat: '',
-  area_id: defaultAreaId ? String(defaultAreaId) : '',
-  kategori_id: defaultCatId ? String(defaultCatId) : '',
+  name: '',
+  owner: '',
+  phone: '',
+  address: '',
+  areaId: defaultAreaId ? String(defaultAreaId) : '',
+  categoryId: defaultCatId ? String(defaultCatId) : '',
   lat: '',
   lng: '',
-  foto: [],
-  catatan: '',
+  photos: [],
+  note: '',
 });
 
 export default function AuditMobile() {
   const { user } = useAuth();
-  const { online, enqueue, queue } = useSync();
+  const { online, enqueue } = useSync();
   const { toast } = useToast();
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
 
   const [serverData, setServerData] = useState({
-    sales: [],
-    kategori_prospek: [],
-    areas: [],
-    audit_templates: [],
+    audits: [],
+    prospects: [],
     outlets: [],
-    rute_kunjungan: [],
-    produk: [],
-    audit_survey: [],
-    prospek: [],
+    sales: [],
+    areas: [],
+    categories: [],
+    products: [],
+    checkins: [],
+    templates: [],
   });
   const [loading, setLoading] = useState(true);
-
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [
-        salesList,
-        catList,
-        areaList,
-        tplList,
-        outletList,
-        visitList,
-        prodList,
-        auditList,
-        prospekList,
-      ] = await Promise.all([
-        fetchReferenceList('sales').catch(() => []),
-        fetchReferenceList('kategori_prospek').catch(() => []),
-        fetchReferenceList('areas').catch(() => []),
-        fetchReferenceList('audit_templates').catch(() => []),
-        fetchReferenceList('outlets').catch(() => []),
-        fetchReferenceList('rute_kunjungan').catch(() => []),
-        fetchReferenceList('produk').catch(() => []),
-        fetchReferenceList('audit').catch(() => []),
-        fetchReferenceList('prospek').catch(() => []),
-      ]);
-
-      setServerData({
-        sales: salesList,
-        kategori_prospek: catList,
-        areas: areaList,
-        audit_templates: tplList,
-        outlets: outletList,
-        rute_kunjungan: visitList,
-        produk: prodList,
-        audit_survey: auditList,
-        prospek: prospekList,
-      });
-    } catch (err) {
-      toast(getServerErrorMessage(err, 'Gagal memuat data audit & prospek dari server.'), 'error');
-    } finally {
-      setLoading(false);
-    }
-  }, [toast]);
-
-  useEffect(() => {
-    loadData();
-  }, [loadData]);
-
-  const dbSnapshot = {
-    ...serverData,
-    sync_queue: Array.isArray(queue) ? queue : [],
-  };
-
-  const salesProfile = (serverData.sales || []).find((s) => String(s.id) === String(user.sales_id));
-  const activeCategories = (serverData.kategori_prospek || []).filter((c) => (c.status || 'active') === 'active');
-  const activeAreas = (serverData.areas || []).filter((a) => (a.status || 'active') === 'active');
-  const activeTemplate = getActiveAuditTemplate(dbSnapshot);
-  const questions = activeTemplate.pertanyaan || activeTemplate.questions || [];
 
   const [homeTab, setHomeTab] = useState(() => (
     searchParams.get('tab') === 'prospect' ? 'prospect' : 'audit'
   ));
   const [draft, setDraft] = useState(() => {
-    const initOutletId = location.state?.outlet_id ?? location.state?.outletId;
-    if (initOutletId) {
-      return { step: 'form', outlet_id: initOutletId, answers: {}, stocks: {}, foto: [], catatan: '' };
+    if (location.state?.outletId) {
+      return { step: 'form', outletId: location.state.outletId, answers: {}, stocks: {}, photos: [], note: '' };
     }
     if (searchParams.get('new') === '1' && searchParams.get('tab') === 'prospect') {
       return { step: 'new_lead' };
@@ -210,9 +162,7 @@ export default function AuditMobile() {
     return null;
   });
 
-  const [leadForm, setLeadForm] = useState(() =>
-    emptyLeadForm(salesProfile?.area_id || activeAreas[0]?.id, activeCategories[0]?.id)
-  );
+  const [leadForm, setLeadForm] = useState(() => emptyLeadForm());
   const [leadErr, setLeadErr] = useState({});
   const [locLoading, setLocLoading] = useState(false);
 
@@ -224,15 +174,97 @@ export default function AuditMobile() {
   const [auditFilter, setAuditFilter] = useState('all');
   const [prospectFilter, setProspectFilter] = useState('all');
 
-  useEffect(() => {
-    if (loading) return;
-    setLeadForm((prev) => ({
-      ...prev,
-      area_id: prev.area_id || (salesProfile?.area_id ? String(salesProfile.area_id) : (activeAreas[0]?.id ? String(activeAreas[0].id) : '')),
-      kategori_id: prev.kategori_id || (activeCategories[0]?.id ? String(activeCategories[0].id) : ''),
-    }));
-  }, [loading, salesProfile, activeAreas, activeCategories]);
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [
+        auditList,
+        prospectList,
+        outletList,
+        salesList,
+        areaList,
+        catList,
+        prodList,
+        visitList,
+        tplList,
+      ] = await Promise.all([
+        fetchReferenceList('audit-surveys').catch(() => []),
+        fetchReferenceList('prospek').catch(() => []),
+        fetchReferenceList('outlet').catch(() => []),
+        fetchReferenceList('sales').catch(() => []),
+        fetchReferenceList('area-kerja').catch(() => []),
+        fetchReferenceList('kategori-prospek').catch(() => []),
+        fetchReferenceList('produk').catch(() => []),
+        fetchReferenceList('rute-kunjungan').catch(() => []),
+        fetchReferenceList('audit-templates').catch(() => []),
+      ]);
 
+      setServerData({
+        audits: auditList,
+        prospects: prospectList,
+        outlets: outletList,
+        sales: salesList,
+        areas: areaList,
+        categories: catList,
+        products: prodList,
+        checkins: visitList,
+        templates: tplList,
+      });
+    } catch (err) {
+      toast(getServerErrorMessage(err, 'Gagal memuat data audit dari server.'), 'error');
+    } finally {
+      setLoading(false);
+    }
+  }, [toast]);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
+
+  const salesId = user?.sales_id ?? user?.salesId;
+  const salesProfile = useMemo(
+    () => serverData.sales.find((s) => String(s.id) === String(salesId)),
+    [serverData.sales, salesId]
+  );
+  const activeCategories = useMemo(
+    () => serverData.categories.filter((c) => isRecordActive(c.status)),
+    [serverData.categories]
+  );
+  const activeAreas = useMemo(
+    () => serverData.areas.filter((a) => isRecordActive(a.status)),
+    [serverData.areas]
+  );
+
+  const activeTemplate = useMemo(() => {
+    const found = serverData.templates.find((t) => isRecordActive(t.status)) || serverData.templates[0];
+    const rawQ = found?.questions || found?.pertanyaan || [];
+    if (Array.isArray(rawQ) && rawQ.length > 0) {
+      return {
+        id: found.id,
+        code: found.kode_template || found.code || 'TPL-AUD-001',
+        name: found.nama_template || found.name || 'Audit Display & Stock-Take',
+        description: found.deskripsi || found.description || '',
+        questions: rawQ.map((q, idx) => ({
+          id: q.id || `q_${idx}`,
+          label: q.teks_pertanyaan || q.label || q.pertanyaan || `Pertanyaan ${idx + 1}`,
+          type: q.tipe_jawaban || q.type || 'scale_3',
+          required: q.wajib !== false && q.required !== false,
+          weight: Number(q.bobot ?? q.weight) || 1,
+        })),
+      };
+    }
+    return {
+      id: found?.id || 1,
+      code: 'TPL-AUD-001',
+      name: 'Audit Display & Stock-Take',
+      description: '',
+      questions: DEFAULT_QUESTIONS,
+    };
+  }, [serverData.templates]);
+
+  const questions = activeTemplate.questions;
+
+  // Tangani query parameter ?tab=prospect&new=1 tanpa memicu loop render
   useEffect(() => {
     const tParam = searchParams.get('tab');
     const newParam = searchParams.get('new');
@@ -245,52 +277,87 @@ export default function AuditMobile() {
         setSearchParams({ tab: 'prospect' }, { replace: true });
       }
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchParams]);
+  }, [searchParams, setSearchParams, salesProfile?.area_id, activeAreas, activeCategories]);
 
-  const outlet = (serverData.outlets || []).find((o) => String(o.id) === String(draft?.outlet_id));
+  const outlet = serverData.outlets.find((o) => String(o.id) === String(draft?.outletId));
   const step = draft ? (draft.step === 'form' && !outlet && !loading ? 'outlet' : draft.step) : null;
 
-  const outlets = (serverData.outlets || []).filter((o) => {
-    const q = outletSearch.trim().toLowerCase();
-    return (o.status || 'active') === 'active' && (!q || (o.nama || '').toLowerCase().includes(q) || (o.alamat || '').toLowerCase().includes(q));
-  });
+  const outlets = serverData.outlets
+    .map((o) => ({
+      ...o,
+      name: o.nama_outlet || o.nama || o.name || '-',
+      address: o.alamat || o.address || '-',
+    }))
+    .filter((o) => {
+      const q = outletSearch.trim().toLowerCase();
+      return isRecordActive(o.status) && (!q || o.name.toLowerCase().includes(q) || o.address.toLowerCase().includes(q));
+    });
+
   const ckOutlets = new Set(
-    (serverData.rute_kunjungan || [])
-      .filter((c) => String(c.sales_id) === String(user.sales_id) && c.tanggal === todayISO())
-      .map((c) => String(c.outlet_id))
+    serverData.checkins
+      .filter((c) => {
+        const cDate = String(c.tanggal_rute || c.tanggal || c.date || '').slice(0, 10);
+        return String(c.sales_id ?? c.salesId) === String(salesId) && cDate === todayISO();
+      })
+      .map((c) => String(c.outlet_id ?? c.outletId))
   );
-  const products = (serverData.produk || [])
+
+  const products = serverData.products
     .map((p) => ({
       ...p,
-      stok: Array.isArray(p.stok_gudang) && p.stok_gudang.length > 0
+      name: p.nama_produk || p.nama || p.name || '-',
+      stock: Array.isArray(p.stok_gudang) && p.stok_gudang.length > 0
         ? p.stok_gudang.reduce((sum, sg) => sum + (Number(sg.stok ?? sg.stok_tercatat) || 0), 0)
-        : Number(p.stok ?? 0),
-      satuan: p.satuan_dasar?.kode_satuan || p.satuan || 'pcs',
+        : Number(p.stok ?? p.stock ?? 0),
+      unit: p.satuan_dasar?.kode_satuan || p.satuan || p.unit || 'pcs',
+      pcsPerUnit: Number(p.pcs_per_unit || p.isi_per_box) || 1,
     }))
     .filter((p) => {
       const q = productSearch.trim().toLowerCase();
-      return (p.status || 'active') === 'active' && (!q || (p.nama || '').toLowerCase().includes(q) || (p.sku || '').toLowerCase().includes(q));
+      return isRecordActive(p.status) && (!q || p.name.toLowerCase().includes(q) || (p.sku || '').toLowerCase().includes(q));
     });
 
-  const myAudits = (serverData.audit_survey || [])
-    .filter((a) => String(a.sales_id) === String(user.sales_id))
-    .filter((a) => auditFilter === 'all' || a.status === auditFilter)
+  const myAudits = serverData.audits
+    .filter((a) => String(a.sales_id ?? a.salesId) === String(salesId))
+    .filter((a) => {
+      if (auditFilter === 'all') return true;
+      const st = String(a.status_audit || a.status || 'submitted').toLowerCase();
+      if (auditFilter === 'done' || auditFilter === 'submitted') return ['submitted', 'done', 'selesai', 'approved'].includes(st);
+      return st === auditFilter;
+    })
     .slice()
     .reverse();
 
-  const queuedLeads = (dbSnapshot.sync_queue || [])
-    .filter((q) => q.kind === 'prospect' && String(q.payload?.sales_id) === String(user.sales_id))
-    .map((q) => ({ ...q.payload, id: `q_${q.id}`, _queued: true }));
+  const myProspects = serverData.prospects
+    .filter((p) => String(p.sales_id ?? p.salesId) === String(salesId))
+    .filter((p) => prospectFilter === 'all' || (p.status || 'Prospek') === prospectFilter)
+    .slice()
+    .reverse();
 
-  const myProspects = [
-    ...queuedLeads,
-    ...(serverData.prospek || []).filter((p) => String(p.sales_id) === String(user.sales_id)).slice().reverse(),
-  ].filter((p) => prospectFilter === 'all' || p.status === prospectFilter);
+  const outletName = (a) => {
+    if (a?.outlet?.nama_outlet || a?.outlet?.nama) return a.outlet.nama_outlet || a.outlet.nama;
+    const found = serverData.outlets.find((o) => String(o.id) === String(a?.outlet_id ?? a?.outletId ?? a));
+    return found?.nama_outlet || found?.nama || found?.name || '-';
+  };
 
-  const outletName = (id) => (serverData.outlets || []).find((o) => String(o.id) === String(id))?.nama || '-';
-  const areaName = (id) => (serverData.areas || []).find((a) => String(a.id) === String(id))?.nama || '-';
-  const catOf = (id) => (serverData.kategori_prospek || []).find((c) => String(c.id) === String(id));
+  const areaName = (id) => {
+    const found = serverData.areas.find((a) => String(a.id) === String(id));
+    return found?.nama_area || found?.nama || found?.name || '-';
+  };
+
+  const catOf = (id) => {
+    const found = serverData.categories.find((c) => String(c.id) === String(id));
+    if (!found) return null;
+    return { ...found, name: found.nama_kategori || found.nama || found.name };
+  };
+
+  const findSubmittedToday = (outletId) => {
+    const today = todayISO();
+    return serverData.audits.find((a) => {
+      const aDate = String(a.tanggal_audit || a.tanggal || a.date || '').slice(0, 10);
+      return String(a.outlet_id ?? a.outletId) === String(outletId) && aDate === today;
+    }) || null;
+  };
 
   const isQuestionAnswered = (q, idx) => {
     const val = draft?.answers?.[q.id || String(idx)];
@@ -310,7 +377,7 @@ export default function AuditMobile() {
   const liveScore = auditScore(liveChecklist);
   const canSubmit = answeredRequiredCount === requiredQuestions.length && stockCount > 0 && !submitting;
 
-  const removePhoto = (idx) => setDraft((d) => ({ ...d, foto: d.foto.filter((_, i) => i !== idx) }));
+  const removePhoto = (idx) => setDraft((d) => ({ ...d, photos: d.photos.filter((_, i) => i !== idx) }));
 
   const handlePhoto = (e) => {
     const file = e.target.files?.[0];
@@ -318,75 +385,78 @@ export default function AuditMobile() {
     readFileAsDataURL(file, async (url, err) => {
       if (err || !url) { setCameraErr(err || 'Gagal membaca berkas.'); return; }
       setCameraErr('');
-      const lastCk = [...(serverData.rute_kunjungan || [])].reverse().find(
-        (c) => String(c.sales_id) === String(user.sales_id) && String(c.outlet_id) === String(draft.outlet_id) && c.tanggal === todayISO()
+      const lastCk = [...serverData.checkins].reverse().find(
+        (c) =>
+          String(c.sales_id ?? c.salesId) === String(salesId) &&
+          String(c.outlet_id ?? c.outletId) === String(draft.outletId) &&
+          String(c.tanggal_rute || c.tanggal || c.date || '').slice(0, 10) === todayISO()
       );
-      const coords = lastCk && lastCk.lat != null && lastCk.lng != null
-        ? `${Number(lastCk.lat).toFixed(5)}, ${Number(lastCk.lng).toFixed(5)}`
-        : `${outlet?.lat || '-'}, ${outlet?.lng || '-'}`;
+      const lat = lastCk?.lat ?? outlet?.lat ?? 0;
+      const lng = lastCk?.lng ?? outlet?.lng ?? 0;
+      const coords = `${Number(lat).toFixed(5)}, ${Number(lng).toFixed(5)}`;
+      const outLabel = outlet?.nama_outlet || outlet?.nama || outlet?.name || '-';
       const marked = await addWatermark(url, [
-        `Sales: ${user.nama}`,
-        `Outlet: ${outlet?.nama || '-'}`,
+        `Sales: ${user.nama || user.name || '-'}`,
+        `Outlet: ${outLabel}`,
         `Waktu: ${nowStamp()} WIB`,
         `GPS: ${coords}`,
       ]);
-      setDraft((d) => ({ ...d, foto: [...d.foto, marked].slice(0, 3) }));
+      setDraft((d) => ({ ...d, photos: [...d.photos, marked].slice(0, 3) }));
     });
     e.target.value = '';
   };
 
   const submitAudit = async () => {
-    if (!canSubmit || !outlet) return;
-    if (findSubmittedAudit(dbSnapshot, draft.outlet_id)) {
+    if (!canSubmit) return;
+    if (findSubmittedToday(draft.outletId)) {
       toast('Audit outlet ini sudah terkirim hari ini — form terkunci.', 'warning');
       return;
     }
     setSubmitting(true);
 
     const checklist = buildChecklistSnapshot(questions, draft.answers || {});
-    const skor = auditScore(checklist);
+    const score = auditScore(checklist);
     const stocks = Object.entries(draft.stocks).map(([pid, actual]) => {
-      const p = (serverData.produk || []).find((x) => String(x.id) === String(pid));
+      const p = products.find((x) => String(x.id) === String(pid));
       if (!p) return null;
-      const refStock = getOutletProductRefStock(dbSnapshot, draft.outlet_id, p.id);
       const actualNum = Number(actual);
       const health = getOutletStockHealth(actualNum);
       return {
         produk_id: Number(p.id),
-        nama_produk: p.nama,
-        stok_sistem: refStock,
+        nama_produk: p.name,
+        stok_sistem: null,
         stok_aktual: actualNum,
-        selisih: refStock === null ? 0 : actualNum - refStock,
+        selisih: 0,
         status_stok: health.key,
       };
     }).filter(Boolean);
 
     const t = todayISO();
+    const auditNo = `AUD-${t.replace(/-/g, '')}-${String(serverData.audits.length + 1).padStart(3, '0')}`;
     const payload = {
-      nomor_audit: `AUD-${t.replace(/-/g, '')}-${String(
-        (serverData.audit_survey || []).length + 1 + (dbSnapshot.sync_queue || []).filter((x) => x.kind === 'audit').length
-      ).padStart(3, '0')}`,
+      nomor_audit: auditNo,
+      tanggal_audit: t,
       tanggal: t,
-      waktu: nowStamp().slice(11, 16) || '09:00',
-      sales_id: Number(user.sales_id),
-      outlet_id: Number(draft.outlet_id),
+      sales_id: Number(salesId),
+      outlet_id: Number(draft.outletId),
       template_id: activeTemplate.id,
-      template_kode: activeTemplate.kode || 'TPL-AUD-001',
-      template_nama: activeTemplate.nama,
-      template_versi: 1,
+      template_nama: activeTemplate.name,
+      skor_kepatuhan: score,
+      skor: score,
       checklist,
-      answers: checklist.map((ans) => ({
-        pertanyaan_id: ans.id,
-        pertanyaan_teks: ans.label,
-        tipe_jawaban: ans.type,
-        jawaban: String(ans.answer ?? ''),
-        skor_poin: ans.points ?? 0,
-        bobot: ans.weight ?? 1,
+      answers: checklist.map((c) => ({
+        pertanyaan_teks: c.item,
+        tipe_jawaban: c.type || 'scale_3',
+        jawaban: String(c.answer ?? ''),
+        skor_poin: Number(c.score) || 0,
+        bobot: Number(c.weight) || 1,
       })),
-      skor,
+      stock_takes: stocks,
       stocks,
-      foto: draft.foto,
-      catatan: draft.catatan.trim(),
+      foto_bukti: draft.photos,
+      foto: draft.photos,
+      catatan: draft.note.trim() || null,
+      status_audit: 'submitted',
       status: 'submitted',
     };
 
@@ -399,17 +469,17 @@ export default function AuditMobile() {
     }
 
     try {
-      const res = await apiRequest('/v1/audit', {
+      const res = await apiRequest('/v1/audit-surveys', {
         method: 'POST',
         body: JSON.stringify(payload),
       });
       const rec = res?.data ?? res;
       await loadData();
-      toast(res?.message || `Audit ${rec?.nomor_audit || payload.nomor_audit} tersimpan — skor ${skor}/100.`, 'success');
+      toast(`Audit ${rec?.nomor_audit || auditNo} tersimpan — skor ${score}/100.`, 'success');
       setDraft(null);
       if (rec?.id) setDetailId(rec.id);
     } catch (err) {
-      toast(getServerErrorMessage(err, 'Gagal menyimpan hasil audit ke server.'), 'error');
+      toast(getServerErrorMessage(err, 'Gagal menyimpan laporan audit ke server.'), 'error');
     } finally {
       setSubmitting(false);
     }
@@ -445,7 +515,7 @@ export default function AuditMobile() {
               if (data?.display_name) {
                 setLeadForm((f) => ({
                   ...f,
-                  alamat: f.alamat.trim() ? f.alamat : data.display_name.slice(0, 200),
+                  address: f.address.trim() ? f.address : data.display_name.slice(0, 200),
                 }));
               }
             }
@@ -457,7 +527,7 @@ export default function AuditMobile() {
         toast('Titik koordinat GPS toko prospek berhasil dikunci.', 'success');
       },
       () => {
-        const fallbackArea = (serverData.areas || []).find((a) => String(a.id) === String(leadForm.area_id || salesProfile?.area_id));
+        const fallbackArea = serverData.areas.find((a) => String(a.id) === String(leadForm.areaId || salesProfile?.area_id));
         if (fallbackArea?.lat && fallbackArea?.lng) {
           setLeadForm((f) => ({
             ...f,
@@ -482,34 +552,34 @@ export default function AuditMobile() {
       setCameraErr('');
       const coords = leadForm.lat && leadForm.lng ? `${leadForm.lat}, ${leadForm.lng}` : 'Belum dikunci';
       const marked = await addWatermark(url, [
-        `Prospek Baru: ${leadForm.nama.trim() || 'Toko Lapangan'}`,
-        `Sales: ${user.nama}`,
+        `Prospek Baru: ${leadForm.name.trim() || 'Toko Lapangan'}`,
+        `Sales: ${user.nama || user.name || '-'}`,
         `Waktu: ${nowStamp()} WIB`,
         `GPS: ${coords}`,
       ]);
-      setLeadForm((f) => ({ ...f, foto: [...f.foto, marked].slice(0, 2) }));
+      setLeadForm((f) => ({ ...f, photos: [...f.photos, marked].slice(0, 2) }));
     });
     e.target.value = '';
   };
 
   const submitNewLead = async () => {
     const errs = {};
-    const cleanPhone = leadForm.telepon.replace(/\D/g, '');
-    if (!leadForm.nama.trim()) errs.nama = 'Nama toko prospek wajib diisi.';
-    if (!leadForm.kategori_id) errs.kategori_id = 'Kategori prospek wajib dipilih dari Master Data.';
-    if (!leadForm.pemilik.trim()) errs.pemilik = 'Nama pemilik / PIC toko wajib diisi.';
+    const cleanPhone = leadForm.phone.replace(/\D/g, '');
+    if (!leadForm.name.trim()) errs.name = 'Nama toko prospek wajib diisi.';
+    if (!leadForm.categoryId) errs.categoryId = 'Kategori prospek wajib dipilih dari Master Data.';
+    if (!leadForm.owner.trim()) errs.owner = 'Nama pemilik / PIC toko wajib diisi.';
     if (!cleanPhone || cleanPhone.length < 10 || cleanPhone.length > 15) {
-      errs.telepon = 'Nomor telepon wajib berupa 10–15 digit angka.';
+      errs.phone = 'Nomor telepon wajib berupa 10–15 digit angka.';
     }
-    if (!leadForm.area_id) errs.area_id = 'Area kerja wajib dipilih.';
-    if (!leadForm.alamat.trim()) errs.alamat = 'Alamat lengkap toko prospek wajib diisi.';
+    if (!leadForm.areaId) errs.areaId = 'Area kerja wajib dipilih.';
+    if (!leadForm.address.trim()) errs.address = 'Alamat lengkap toko prospek wajib diisi.';
 
-    const dup = (serverData.prospek || []).find(
+    const dup = serverData.prospects.find(
       (p) =>
-        (p.nama || '').trim().toLowerCase() === leadForm.nama.trim().toLowerCase() &&
-        String(p.area_id) === String(leadForm.area_id)
+        (p.nama_prospek || p.nama || '').trim().toLowerCase() === leadForm.name.trim().toLowerCase() &&
+        String(p.area_id) === String(leadForm.areaId)
     );
-    if (dup) errs.nama = 'Toko prospek dengan nama ini sudah terdaftar di area kerja tersebut.';
+    if (dup) errs.name = 'Toko prospek dengan nama ini sudah terdaftar di area kerja tersebut.';
 
     setLeadErr(errs);
     if (Object.keys(errs).length > 0) return;
@@ -519,20 +589,22 @@ export default function AuditMobile() {
     const lngNum = leadForm.lng !== '' ? Number(leadForm.lng) : null;
 
     const payload = {
-      nama: leadForm.nama.trim(),
-      pemilik: leadForm.pemilik.trim(),
+      nama_prospek: leadForm.name.trim(),
+      nama: leadForm.name.trim(),
+      nama_pemilik: leadForm.owner.trim(),
+      pemilik: leadForm.owner.trim(),
       telepon: cleanPhone,
-      alamat: leadForm.alamat.trim(),
-      area_id: Number(leadForm.area_id),
-      sales_id: Number(user.sales_id),
-      kategori_id: Number(leadForm.kategori_id),
+      alamat: leadForm.address.trim(),
+      area_id: Number(leadForm.areaId),
+      sales_id: Number(salesId),
+      kategori_id: Number(leadForm.categoryId),
       status: 'Prospek',
       sumber: 'mobile_sales',
       tanggal: todayISO(),
       lat: Number.isFinite(latNum) ? latNum : null,
       lng: Number.isFinite(lngNum) ? lngNum : null,
-      foto: leadForm.foto,
-      catatan: leadForm.catatan.trim(),
+      foto: leadForm.photos,
+      catatan: leadForm.note.trim() || null,
     };
 
     if (!online) {
@@ -545,37 +617,37 @@ export default function AuditMobile() {
     }
 
     try {
-      const res = await apiRequest('/v1/prospek', {
+      await apiRequest('/v1/prospek', {
         method: 'POST',
         body: JSON.stringify(payload),
       });
       await loadData();
-      toast(res?.message || `Toko prospek "${payload.nama}" berhasil didaftarkan.`, 'success');
+      toast(`Toko prospek "${payload.nama_prospek}" berhasil didaftarkan.`, 'success');
       setHomeTab('prospect');
       setDraft(null);
     } catch (err) {
-      toast(getServerErrorMessage(err, 'Gagal mendaftarkan prospek baru ke server.'), 'error');
+      toast(getServerErrorMessage(err, 'Gagal mendaftarkan prospek baru.'), 'error');
     } finally {
       setSubmitting(false);
     }
   };
 
   if (step === 'new_lead') {
-    const selectedCat = catOf(leadForm.kategori_id);
+    const selectedCat = catOf(leadForm.categoryId);
     const leadReady = Boolean(
-      leadForm.nama.trim() &&
-      leadForm.kategori_id &&
-      leadForm.pemilik.trim() &&
-      leadForm.telepon.trim() &&
-      leadForm.area_id &&
-      leadForm.alamat.trim()
+      leadForm.name.trim() &&
+      leadForm.categoryId &&
+      leadForm.owner.trim() &&
+      leadForm.phone.trim() &&
+      leadForm.areaId &&
+      leadForm.address.trim()
     ) && !submitting;
 
     return (
       <Stack spacing={1.25} sx={{ pb: 7 }}>
         <PageHeaderBack
           title="Akuisisi Prospek Baru"
-          caption="Pendaftaran calon pelanggan baru di lapangan (BR-MD-LEAD-002)"
+          caption="Pendaftaran calon pelanggan baru di lapangan"
           onBack={() => setDraft(null)}
         />
 
@@ -593,10 +665,10 @@ export default function AuditMobile() {
                 size="small"
                 label="Nama Toko / Prospek Baru *"
                 placeholder="mis. Toko Berkah Mandiri"
-                value={leadForm.nama}
-                onChange={(e) => { setLeadForm((f) => ({ ...f, nama: e.target.value })); setLeadErr((p) => ({ ...p, nama: '' })); }}
-                error={!!leadErr.nama}
-                helperText={leadErr.nama || ''}
+                value={leadForm.name}
+                onChange={(e) => { setLeadForm((f) => ({ ...f, name: e.target.value })); setLeadErr((p) => ({ ...p, name: '' })); }}
+                error={!!leadErr.name}
+                helperText={leadErr.name || ''}
                 inputProps={{ maxLength: 100 }}
                 fullWidth
               />
@@ -605,15 +677,15 @@ export default function AuditMobile() {
                 select
                 size="small"
                 label="Kategori Prospek (Master Data) *"
-                value={leadForm.kategori_id}
-                onChange={(e) => { setLeadForm((f) => ({ ...f, kategori_id: e.target.value })); setLeadErr((p) => ({ ...p, kategori_id: '' })); }}
-                error={!!leadErr.kategori_id}
-                helperText={leadErr.kategori_id || (selectedCat?.deskripsi ? `${selectedCat.deskripsi}` : 'Pilih tingkat potensi toko prospek')}
+                value={leadForm.categoryId}
+                onChange={(e) => { setLeadForm((f) => ({ ...f, categoryId: e.target.value })); setLeadErr((p) => ({ ...p, categoryId: '' })); }}
+                error={!!leadErr.categoryId}
+                helperText={leadErr.categoryId || (selectedCat?.deskripsi ? `${selectedCat.deskripsi}` : 'Pilih tingkat potensi toko prospek')}
                 fullWidth
               >
                 {activeCategories.length ? activeCategories.map((c) => (
                   <MenuItem key={c.id} value={String(c.id)}>
-                    {c.nama}{c.prioritas ? ` — Prioritas ${c.prioritas}` : ''}
+                    {c.nama_kategori || c.nama}
                   </MenuItem>
                 )) : (
                   <MenuItem value="" disabled>Master Kategori Prospek belum tersedia</MenuItem>
@@ -624,10 +696,10 @@ export default function AuditMobile() {
                 size="small"
                 label="Nama Pemilik / PIC Toko *"
                 placeholder="mis. Bpk. Hendra"
-                value={leadForm.pemilik}
-                onChange={(e) => { setLeadForm((f) => ({ ...f, pemilik: e.target.value })); setLeadErr((p) => ({ ...p, pemilik: '' })); }}
-                error={!!leadErr.pemilik}
-                helperText={leadErr.pemilik || ''}
+                value={leadForm.owner}
+                onChange={(e) => { setLeadForm((f) => ({ ...f, owner: e.target.value })); setLeadErr((p) => ({ ...p, owner: '' })); }}
+                error={!!leadErr.owner}
+                helperText={leadErr.owner || ''}
                 inputProps={{ maxLength: 100 }}
                 fullWidth
               />
@@ -636,14 +708,14 @@ export default function AuditMobile() {
                 size="small"
                 label="No. Telepon / WhatsApp *"
                 placeholder="0812xxxxxxxx"
-                value={leadForm.telepon}
+                value={leadForm.phone}
                 onChange={(e) => {
                   const digits = e.target.value.replace(/[^\d+]/g, '');
-                  setLeadForm((f) => ({ ...f, telepon: digits }));
-                  setLeadErr((p) => ({ ...p, telepon: '' }));
+                  setLeadForm((f) => ({ ...f, phone: digits }));
+                  setLeadErr((p) => ({ ...p, phone: '' }));
                 }}
-                error={!!leadErr.telepon}
-                helperText={leadErr.telepon || '10–15 digit angka aktif'}
+                error={!!leadErr.phone}
+                helperText={leadErr.phone || '10–15 digit angka aktif'}
                 inputProps={{ maxLength: 15, inputMode: 'tel' }}
                 fullWidth
               />
@@ -659,14 +731,14 @@ export default function AuditMobile() {
                 select
                 size="small"
                 label="Area Kerja *"
-                value={leadForm.area_id}
-                onChange={(e) => { setLeadForm((f) => ({ ...f, area_id: e.target.value })); setLeadErr((p) => ({ ...p, area_id: '' })); }}
-                error={!!leadErr.area_id}
-                helperText={leadErr.area_id || ''}
+                value={leadForm.areaId}
+                onChange={(e) => { setLeadForm((f) => ({ ...f, areaId: e.target.value })); setLeadErr((p) => ({ ...p, areaId: '' })); }}
+                error={!!leadErr.areaId}
+                helperText={leadErr.areaId || ''}
                 fullWidth
               >
                 {activeAreas.map((a) => (
-                  <MenuItem key={a.id} value={String(a.id)}>{a.nama}</MenuItem>
+                  <MenuItem key={a.id} value={String(a.id)}>{a.nama_area || a.nama}</MenuItem>
                 ))}
               </TextField>
 
@@ -690,10 +762,10 @@ export default function AuditMobile() {
                 placeholder="Nama jalan, nomor ruko/toko, kelurahan…"
                 multiline
                 minRows={2}
-                value={leadForm.alamat}
-                onChange={(e) => { setLeadForm((f) => ({ ...f, alamat: e.target.value })); setLeadErr((p) => ({ ...p, alamat: '' })); }}
-                error={!!leadErr.alamat}
-                helperText={leadErr.alamat || ''}
+                value={leadForm.address}
+                onChange={(e) => { setLeadForm((f) => ({ ...f, address: e.target.value })); setLeadErr((p) => ({ ...p, address: '' })); }}
+                error={!!leadErr.address}
+                helperText={leadErr.address || ''}
                 inputProps={{ maxLength: 200 }}
                 fullWidth
               />
@@ -702,27 +774,27 @@ export default function AuditMobile() {
         </Card>
 
         <Card elevation={0} sx={{ borderRadius: 1, border: '1px solid', borderColor: 'divider' }}>
-          <CardHeader title={`3 · Foto Depan Toko & Catatan (${leadForm.foto.length}/2)`} titleTypographyProps={{ fontSize: 12, fontWeight: 700 }} />
+          <CardHeader title={`3 · Foto Depan Toko & Catatan (${leadForm.photos.length}/2)`} titleTypographyProps={{ fontSize: 12, fontWeight: 700 }} />
           <CardContent sx={{ pt: 0 }}>
             <Stack spacing={1}>
               <Box>
                 <input hidden id="lead-cam" type="file" accept="image/*" capture="environment" onChange={handleLeadPhoto} />
                 <label htmlFor="lead-cam">
-                  <Button component="span" size="small" variant="outlined" startIcon={<PhotoCameraRoundedIcon />} disabled={leadForm.foto.length >= 2} sx={{ fontSize: 11 }}>
+                  <Button component="span" size="small" variant="outlined" startIcon={<PhotoCameraRoundedIcon />} disabled={leadForm.photos.length >= 2} sx={{ fontSize: 11 }}>
                     Foto Tampak Depan Toko
                   </Button>
                 </label>
                 {cameraErr && <Typography variant="caption" display="block" sx={{ mt: 0.5, fontSize: 10 }}>{cameraErr}</Typography>}
               </Box>
 
-              {leadForm.foto.length > 0 && (
+              {leadForm.photos.length > 0 && (
                 <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 0.75 }}>
-                  {leadForm.foto.map((ph, i) => (
+                  {leadForm.photos.map((ph, i) => (
                     <Box key={i} sx={{ position: 'relative', aspectRatio: '4/3', borderRadius: 1, overflow: 'hidden', border: '1px solid', borderColor: 'divider' }}>
                       <Box component="img" src={ph} sx={{ width: '100%', height: '100%', objectFit: 'cover' }} />
                       <IconButton
                         size="small"
-                        onClick={() => setLeadForm((f) => ({ ...f, foto: f.foto.filter((_, idx) => idx !== i) }))}
+                        onClick={() => setLeadForm((f) => ({ ...f, photos: f.photos.filter((_, idx) => idx !== i) }))}
                         sx={{ position: 'absolute', top: 4, right: 4, bgcolor: 'rgba(15,23,42,0.65)', color: '#fff' }}
                       >
                         <CloseRoundedIcon sx={{ fontSize: 14 }} />
@@ -738,8 +810,8 @@ export default function AuditMobile() {
                 placeholder="mis. Berminat paket minuman kemasan & sembako, minta dikunjungi pekan depan"
                 multiline
                 minRows={2}
-                value={leadForm.catatan}
-                onChange={(e) => setLeadForm((f) => ({ ...f, catatan: e.target.value }))}
+                value={leadForm.note}
+                onChange={(e) => setLeadForm((f) => ({ ...f, note: e.target.value }))}
                 inputProps={{ maxLength: 255 }}
                 fullWidth
               />
@@ -751,7 +823,7 @@ export default function AuditMobile() {
           ready={leadReady}
           loading={submitting}
           actionLabel="Daftarkan Prospek Baru"
-          statusText={selectedCat ? `Kategori: ${selectedCat.nama} • PIC: ${user.nama}` : 'Lengkapi kolom bertanda *'}
+          statusText={selectedCat ? `Kategori: ${selectedCat.name} • PIC: ${user.nama || user.name || '-'}` : 'Lengkapi kolom bertanda *'}
           onClick={submitNewLead}
         />
       </Stack>
@@ -768,7 +840,7 @@ export default function AuditMobile() {
               variant="contained"
               size="small"
               startIcon={<FactCheckRoundedIcon fontSize="small" />}
-              onClick={() => setDraft({ step: 'outlet', answers: {}, stocks: {}, foto: [], catatan: '' })}
+              onClick={() => setDraft({ step: 'outlet', answers: {}, stocks: {}, photos: [], note: '' })}
               sx={{ fontSize: 11 }}
             >
               Mulai Audit
@@ -829,26 +901,31 @@ export default function AuditMobile() {
                 />
               ))}
             </Stack>
-            {myAudits.length ? myAudits.map((a) => (
-              <Card
-                key={a.id}
-                elevation={0}
-                onClick={() => setDetailId(a.id)}
-                sx={{ cursor: 'pointer', borderRadius: 1, border: '1px solid', borderColor: 'divider' }}
-              >
-                <CardContent sx={{ p: 1.25, '&:last-child': { pb: 1.25 } }}>
-                  <Stack direction="row" justifyContent="space-between" alignItems="center">
-                    <Typography fontWeight={700} fontSize={12}>{a.outlet?.nama || outletName(a.outlet_id)}</Typography>
-                    <Stack direction="row" spacing={0.5} alignItems="center">
-                      <Chip size="small" color={scoreColor(a.skor)} variant="outlined" label={`${a.skor}/100`} sx={{ borderRadius: 1 }} />
+            {myAudits.length ? myAudits.map((a) => {
+              const skor = Number(a.skor_kepatuhan ?? a.skor) || 0;
+              const rawFoto = a.foto_bukti ?? a.foto;
+              const fotoCount = Array.isArray(rawFoto) ? rawFoto.length : rawFoto ? 1 : 0;
+              return (
+                <Card
+                  key={a.id}
+                  elevation={0}
+                  onClick={() => setDetailId(a.id)}
+                  sx={{ cursor: 'pointer', borderRadius: 1, border: '1px solid', borderColor: 'divider' }}
+                >
+                  <CardContent sx={{ p: 1.25, '&:last-child': { pb: 1.25 } }}>
+                    <Stack direction="row" justifyContent="space-between" alignItems="center">
+                      <Typography fontWeight={700} fontSize={12}>{outletName(a)}</Typography>
+                      <Stack direction="row" spacing={0.5} alignItems="center">
+                        <Chip size="small" color={scoreColor(skor)} variant="outlined" label={`${skor}/100`} sx={{ borderRadius: 1 }} />
+                      </Stack>
                     </Stack>
-                  </Stack>
-                  <Typography variant="caption" color="text.secondary" display="block" sx={{ fontSize: 9.5 }}>
-                    {a.nomor_audit} • {a.tanggal} • {a.foto?.length || 0} foto
-                  </Typography>
-                </CardContent>
-              </Card>
-            )) : <EmptyState message="Belum ada laporan audit." />}
+                    <Typography variant="caption" color="text.secondary" display="block" sx={{ fontSize: 9.5 }}>
+                      {a.nomor_audit || `#AUD-${a.id}`} • {String(a.tanggal_audit || a.tanggal || '-').slice(0, 10)} • {fotoCount} foto
+                    </Typography>
+                  </CardContent>
+                </Card>
+              );
+            }) : <EmptyState message="Belum ada laporan audit." />}
           </>
         ) : (
           <>
@@ -882,14 +959,13 @@ export default function AuditMobile() {
                   <CardContent sx={{ p: 1.25, '&:last-child': { pb: 1.25 } }}>
                     <Stack direction="row" justifyContent="space-between" alignItems="flex-start" spacing={0.75}>
                       <Box sx={{ minWidth: 0 }}>
-                        <Typography fontWeight={700} fontSize={12} noWrap>{p.nama}</Typography>
+                        <Typography fontWeight={700} fontSize={12} noWrap>{p.nama_prospek || p.nama}</Typography>
                         <Typography variant="caption" color="text.secondary" display="block" noWrap sx={{ fontSize: 9.5 }}>
-                          {p.pemilik || '-'} • {p.telepon || '-'} • {areaName(p.area_id)}
+                          {p.nama_pemilik || p.pemilik || '-'} • {p.telepon || '-'} • {areaName(p.area_id)}
                         </Typography>
                       </Box>
                       <Stack direction="row" spacing={0.5} sx={{ flexShrink: 0 }}>
-                        {p._queued && <Chip size="small" color="warning" label="Antrean Offline" sx={{ height: 18, fontSize: 10, borderRadius: 1 }} />}
-                        {cat && <Chip size="small" color="primary" variant="outlined" label={cat.nama} sx={{ height: 18, fontSize: 10, borderRadius: 1 }} />}
+                        {cat && <Chip size="small" color="primary" variant="outlined" label={cat.name} sx={{ height: 18, fontSize: 10, borderRadius: 1 }} />}
                       </Stack>
                     </Stack>
                     <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 0.5, fontSize: 9.5 }}>
@@ -898,7 +974,7 @@ export default function AuditMobile() {
                     <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mt: 0.6 }}>
                       <Chip size="small" label={p.status || 'Prospek'} sx={{ height: 18, fontSize: 10, borderRadius: 1 }} />
                       {p.lat && p.lng && (
-                        <Typography variant="caption" color="text.secondary" sx={{ fontFamily: 'monospace', fontSize: 9.5 }}>
+                        <Typography variant="caption" color="text.secondary" sx={{ fontSize: 9.5 }}>
                           GPS: {Number(p.lat).toFixed(4)}, {Number(p.lng).toFixed(4)}
                         </Typography>
                       )}
@@ -912,7 +988,7 @@ export default function AuditMobile() {
           </>
         )}
 
-        <AuditDetailDialog open={!!detailId} auditId={detailId} onClose={() => setDetailId(null)} onChanged={loadData} />
+        <AuditDetailDialog open={!!detailId} auditId={detailId} onClose={() => setDetailId(null)} onSaved={loadData} />
       </Stack>
     );
   }
@@ -922,7 +998,7 @@ export default function AuditMobile() {
       <Stack spacing={1.25}>
         <PageHeaderBack
           title="Pilih Outlet Audit"
-          caption={`Form Aktif: ${activeTemplate.nama}`}
+          caption={`Form Aktif: ${activeTemplate.name}`}
           onBack={() => setDraft(null)}
         />
         <TextField
@@ -932,10 +1008,8 @@ export default function AuditMobile() {
           InputProps={{ startAdornment: (<InputAdornment position="start"><SearchRoundedIcon fontSize="small" /></InputAdornment>) }}
           size="small"
         />
-        {loading ? (
-          <Box sx={{ py: 4, textAlign: 'center' }}><CircularProgress size={24} /></Box>
-        ) : outlets.length ? outlets.map((o) => {
-          const done = findSubmittedAudit(dbSnapshot, o.id);
+        {outlets.length ? outlets.map((o) => {
+          const done = findSubmittedToday(o.id);
           return (
             <Card
               key={o.id}
@@ -944,7 +1018,7 @@ export default function AuditMobile() {
                 done
                   ? setDetailId(done.id)
                   : (ckOutlets.has(String(o.id))
-                    ? setDraft({ step: 'form', outlet_id: o.id, answers: {}, stocks: {}, foto: [], catatan: '' })
+                    ? setDraft({ step: 'form', outletId: o.id, answers: {}, stocks: {}, photos: [], note: '' })
                     : toast('Outlet belum check-in hari ini — buka halaman Rute (menu bawah) untuk check-in terlebih dahulu.', 'warning'))
               )}
               sx={{
@@ -960,40 +1034,37 @@ export default function AuditMobile() {
                   <StorefrontRoundedIcon fontSize="small" />
                 </Avatar>
                 <Box sx={{ flex: 1, minWidth: 0 }}>
-                  <Typography fontWeight={700} fontSize={12} noWrap>{o.nama}</Typography>
-                  <Typography variant="caption" color="text.secondary" noWrap display="block" sx={{ fontSize: 9.5 }}>{o.alamat}</Typography>
+                  <Typography fontWeight={700} fontSize={12} noWrap>{o.name}</Typography>
+                  <Typography variant="caption" color="text.secondary" noWrap display="block" sx={{ fontSize: 9.5 }}>{o.address}</Typography>
                 </Box>
-                {done && <Chip size="small" color="success" icon={<LockRoundedIcon fontSize="small" />} label="Sudah diaudit" sx={{ borderRadius: 1 }} />}
+                {done && <Chip size="small" color="success" variant="outlined" label="Sudah diaudit" sx={{ fontSize: '0.65rem', borderRadius: 1 }} />}
                 {!done && !ckOutlets.has(String(o.id)) && <Chip size="small" color="warning" variant="outlined" label="Belum Check-In" sx={{ fontSize: '0.65rem', borderRadius: 1 }} />}
               </CardContent>
             </Card>
           );
         }) : <EmptyState message="Outlet tidak ditemukan." />}
 
-        <AuditDetailDialog open={!!detailId} auditId={detailId} onClose={() => setDetailId(null)} onChanged={loadData} />
+        <AuditDetailDialog open={!!detailId} auditId={detailId} onClose={() => setDetailId(null)} onSaved={loadData} />
       </Stack>
     );
   }
 
-  if (loading && !outlet) {
-    return <Box sx={{ py: 6, textAlign: 'center' }}><CircularProgress size={26} /></Box>;
-  }
-
-  const locked = findSubmittedAudit(dbSnapshot, outlet.id);
+  const outLabel = outlet?.nama_outlet || outlet?.nama || outlet?.name || '-';
+  const locked = outlet ? findSubmittedToday(outlet.id) : null;
 
   if (locked) {
     return (
       <Stack spacing={1.5}>
-        <PageHeaderBack title="Audit Terkunci" caption={outlet.nama} onBack={() => setDraft(null)} />
+        <PageHeaderBack title="Audit Terkunci" caption={outLabel} onBack={() => setDraft(null)} />
         <Alert
           severity="warning"
           icon={<LockRoundedIcon fontSize="small" />}
           action={<Button size="small" onClick={() => setDetailId(locked.id)} sx={{ fontSize: 11 }}>Lihat Hasil</Button>}
           sx={{ fontSize: 11 }}
         >
-          Outlet <b>{outlet.nama}</b> sudah diaudit hari ini — form <b>terkunci</b> untuk mencegah data ganda.
+          Outlet <b>{outLabel}</b> sudah diaudit hari ini — form <b>terkunci</b> untuk mencegah data ganda.
         </Alert>
-        <AuditDetailDialog open={!!detailId} auditId={detailId} onClose={() => setDetailId(null)} onChanged={loadData} />
+        <AuditDetailDialog open={!!detailId} auditId={detailId} onClose={() => setDetailId(null)} onSaved={loadData} />
       </Stack>
     );
   }
@@ -1006,7 +1077,7 @@ export default function AuditMobile() {
     <Stack spacing={1.25} sx={{ pb: 6 }}>
       <PageHeaderBack
         title="Audit — Form Kunjungan"
-        caption={`${outlet.nama}`}
+        caption={outLabel}
         onBack={() => setDraft(null)}
         right={<Chip size="small" color={scoreColor(liveScore)} variant="outlined" label={`Skor ${liveScore}/100`} sx={{ borderRadius: 1 }} />}
       />
@@ -1019,8 +1090,8 @@ export default function AuditMobile() {
 
       <Card elevation={0} sx={{ borderRadius: 1, border: '1px solid', borderColor: 'divider' }}>
         <CardHeader
-          title={`1 · ${activeTemplate.nama} — ${totalAnsweredCount}/${questions.length}`}
-          subheader={activeTemplate.deskripsi || undefined}
+          title={`1 · ${activeTemplate.name} — ${totalAnsweredCount}/${questions.length}`}
+          subheader={activeTemplate.description || undefined}
           titleTypographyProps={{ fontSize: 12, fontWeight: 700 }}
           subheaderTypographyProps={{ fontSize: 10 }}
         />
@@ -1115,15 +1186,14 @@ export default function AuditMobile() {
           />
           {products.length ? products.map((p) => {
             const actual = draft.stocks[p.id] ?? '';
-            const refStock = getOutletProductRefStock(dbSnapshot, draft.outlet_id, p.id);
             const actualNum = actual === '' ? null : Number(actual);
             const health = actualNum !== null ? getOutletStockHealth(actualNum) : null;
             return (
               <Box key={p.id} sx={{ display: 'flex', alignItems: 'center', gap: 0.75, py: 0.6, borderBottom: '1px dashed', borderColor: 'divider' }}>
                 <Box sx={{ flex: 1, minWidth: 0 }}>
-                  <Typography variant="body2" fontWeight={600} noWrap sx={{ fontSize: 11.5 }}>{p.nama}</Typography>
+                  <Typography variant="body2" fontWeight={600} noWrap sx={{ fontSize: 11.5 }}>{p.name}</Typography>
                   <Typography variant="caption" color="text.secondary" sx={{ fontSize: 9.5 }}>
-                    {refStock !== null ? `Riwayat toko: ${refStock} pcs` : 'Riwayat toko: Belum ada (Stok Awal)'} • Gudang kita: {p.stok} pcs {p.pcs_per_unit > 1 ? ` • 1 ${p.satuan} = ${p.pcs_per_unit} pcs` : ''}
+                    Gudang kita: {p.stock} pcs {p.pcsPerUnit > 1 ? ` • 1 ${p.unit} = ${p.pcsPerUnit} pcs` : ''}
                   </Typography>
                 </Box>
                 <TextField
@@ -1143,11 +1213,9 @@ export default function AuditMobile() {
                 {actualNum !== null && health && (
                   <Box sx={{ display: 'flex', flexDirection: 'column', gap: 0.25, alignItems: 'flex-end' }}>
                     <Chip size="small" color={health.color} variant={health.key === 'ok' ? 'outlined' : 'filled'} label={health.label} sx={{ fontSize: '0.65rem', borderRadius: 1 }} />
-                    {refStock !== null && (
-                      <Typography variant="caption" color="text.secondary" fontSize={9.5} sx={{ textAlign: 'right' }}>
-                        {formatStockMovement({ stok_sistem: refStock, stok_aktual: actualNum })}
-                      </Typography>
-                    )}
+                    <Typography variant="caption" color="text.secondary" fontSize={9.5} sx={{ textAlign: 'right' }}>
+                      {formatStockMovement({ systemStock: null, actualStock: actualNum })}
+                    </Typography>
                   </Box>
                 )}
               </Box>
@@ -1161,11 +1229,11 @@ export default function AuditMobile() {
       </Card>
 
       <Card elevation={0} sx={{ borderRadius: 1, border: '1px solid', borderColor: 'divider' }}>
-        <CardHeader title={`3 · Foto Bukti Kunjungan — ${draft.foto.length}/3`} titleTypographyProps={{ fontSize: 12, fontWeight: 700 }} />
+        <CardHeader title={`3 · Foto Bukti Kunjungan — ${draft.photos.length}/3`} titleTypographyProps={{ fontSize: 12, fontWeight: 700 }} />
         <CardContent sx={{ pt: 0 }}>
           <input hidden id="audit-cam" type="file" accept="image/*" capture="environment" onChange={handlePhoto} />
           <label htmlFor="audit-cam">
-            <Button component="span" variant="outlined" startIcon={<PhotoCameraRoundedIcon />} disabled={draft.foto.length >= 3} sx={{ fontSize: 11 }}>
+            <Button component="span" variant="outlined" startIcon={<PhotoCameraRoundedIcon />} disabled={draft.photos.length >= 3} sx={{ fontSize: 11 }}>
               Ambil Foto (Kamera Langsung)
             </Button>
           </label>
@@ -1173,9 +1241,9 @@ export default function AuditMobile() {
             Wajib kamera langsung — galeri/Camera Roll ditolak. Watermark waktu + GPS otomatis diterapkan. Maks 3 × 2MB.
           </Typography>
           {cameraErr && <Typography variant="caption" color="error" sx={{ display: 'block', mb: 0.75, fontSize: 10 }}>{cameraErr}</Typography>}
-          {draft.foto.length > 0 && (
+          {draft.photos.length > 0 && (
             <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 0.75 }}>
-              {draft.foto.map((ph, i) => (
+              {draft.photos.map((ph, i) => (
                 <Box key={i} sx={{ position: 'relative', aspectRatio: '1', borderRadius: 1, overflow: 'hidden', border: '1px solid', borderColor: 'divider' }}>
                   <Box component="img" src={ph} sx={{ width: '100%', height: '100%', objectFit: 'cover' }} />
                   <IconButton
@@ -1199,8 +1267,8 @@ export default function AuditMobile() {
             label="mis. toko tutup sementara / POSM usai"
             multiline
             minRows={2}
-            value={draft.catatan}
-            onChange={(e) => setDraft((d) => ({ ...d, catatan: e.target.value }))}
+            value={draft.note}
+            onChange={(e) => setDraft((d) => ({ ...d, note: e.target.value }))}
             inputProps={{ maxLength: 500 }}
             size="small"
           />
@@ -1217,7 +1285,7 @@ export default function AuditMobile() {
         onClick={submitAudit}
       />
 
-      <AuditDetailDialog open={!!detailId} auditId={detailId} onClose={() => setDetailId(null)} onChanged={loadData} />
+      <AuditDetailDialog open={!!detailId} auditId={detailId} onClose={() => setDetailId(null)} onSaved={loadData} />
     </Stack>
   );
 }

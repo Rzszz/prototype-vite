@@ -100,7 +100,6 @@ export default function CheckInDialog({ open, onClose, outlet, task, onDone }) {
     const nextResult = { pos, dist, distArea, areaOk };
     setResult(nextResult);
 
-    /* Catat flag pelanggaran GPS ke backend /v1/gps-monitoring untuk audit Supervisor */
     const coordKey = `${pos.lat.toFixed(5)},${pos.lng.toFixed(5)}`;
     if (loggedViolationKeyRef.current !== coordKey && (!areaOk || dist > GEOFENCE_RADIUS_M)) {
       loggedViolationKeyRef.current = coordKey;
@@ -151,20 +150,19 @@ export default function CheckInDialog({ open, onClose, outlet, task, onDone }) {
     if (!result || result.dist > GEOFENCE_RADIUS_M || busy || committed) return;
 
     setBusy(true);
-    const { pos, dist, areaOk } = result;
+    const { pos, dist } = result;
     const stamp = nowStamp();
     const today = todayISO();
 
     const checkinPayload = {
-      tanggal: today,
+      sales_id: Number(salesId),
+      outlet_id: Number(outlet.id),
+      tanggal_rute: today,
+      urutan_kunjungan: 1,
+      status_kunjungan: 'dikunjungi',
       waktu_checkin: stamp,
-      sales_id: salesId,
-      outlet_id: outlet.id,
-      latitude: +pos.lat.toFixed(6),
-      longitude: +pos.lng.toFixed(6),
-      jarak_meter: Math.round(dist),
-      status_validasi: areaOk ? 'valid' : 'luar_area',
-      catatan: `Check-In di ${outletName}`,
+      latitude_checkin: +pos.lat.toFixed(6),
+      longitude_checkin: +pos.lng.toFixed(6),
     };
 
     try {
@@ -180,14 +178,13 @@ export default function CheckInDialog({ open, onClose, outlet, task, onDone }) {
       if (res?.queued) {
         toast(`Mode offline: Check-In disimpan ke antrean IndexedDB (${stamp} WIB).`, 'warning');
       } else {
-        /* Catat log GPS valid & update status tugas pending outlet ini menjadi in_progress */
         await apiRequest('/v1/gps-monitoring', {
           method: 'POST',
           body: JSON.stringify({
             tanggal: today,
             recorded_at: stamp,
-            sales_id: salesId,
-            outlet_id: outlet.id,
+            sales_id: Number(salesId),
+            outlet_id: Number(outlet.id),
             latitude: +pos.lat.toFixed(6),
             longitude: +pos.lng.toFixed(6),
             is_pelanggaran: false,
@@ -196,11 +193,12 @@ export default function CheckInDialog({ open, onClose, outlet, task, onDone }) {
           }),
         }).catch(() => {});
 
-        if (task?.id && task.status === 'pending') {
+        const rawSt = String(task?.status_tugas ?? task?.status ?? '').toLowerCase();
+        if (task?.id && ['pending', 'belum_mulai', 'belum mulai', ''].includes(rawSt)) {
           await apiRequest(`/v1/tugas/${task.id}`, {
             method: 'PUT',
-            body: JSON.stringify({ status: 'in_progress' }),
-          }).catch(() => {});
+            body: JSON.stringify({ status_tugas: 'in_progress' }),
+          });
         }
 
         toast(

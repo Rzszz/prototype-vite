@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { useAuth } from './AuthContext';
 import { apiRequest } from '../utils/api';
 import {
@@ -9,14 +9,13 @@ import {
 
 const SyncContext = createContext(null);
 
-// Pemetaan kind lama (enqueue('audit', payload)) ke endpoint REST API V1
 const KIND_ENDPOINT_MAP = {
-  audit: { endpoint: '/v1/audit', method: 'POST', label: 'Laporan Audit Toko' },
+  audit: { endpoint: '/v1/audit-surveys', method: 'POST', label: 'Laporan Audit Toko' },
   prospect: { endpoint: '/v1/prospek', method: 'POST', label: 'Akuisisi Prospek Baru' },
-  order: { endpoint: '/v1/pesanan', method: 'POST', label: 'Entry Order' },
-  checkin: { endpoint: '/v1/rute-kunjungan/check-in', method: 'POST', label: 'Check-In Kunjungan' },
-  checkout: { endpoint: '/v1/rute-kunjungan/check-out', method: 'POST', label: 'Check-Out Kunjungan' },
-  payment: { endpoint: '/v1/pembayaran', method: 'POST', label: 'Setoran Pembayaran' },
+  order: { endpoint: '/v1/orders', method: 'POST', label: 'Entry Order' },
+  checkin: { endpoint: '/v1/rute-kunjungan', method: 'POST', label: 'Check-In Kunjungan' },
+  checkout: { endpoint: '/v1/rute-kunjungan', method: 'PUT', label: 'Check-Out Kunjungan' },
+  payment: { endpoint: '/v1/pembayaran-invoice', method: 'POST', label: 'Setoran Pembayaran' },
 };
 
 export function SyncProvider({ children }) {
@@ -26,6 +25,7 @@ export function SyncProvider({ children }) {
   const [online, setOnline] = useState(() => navigator.onLine);
   const [queue, setQueue] = useState([]);
   const [syncing, setSyncing] = useState(false);
+  const syncingRef = useRef(false);
 
   const refreshQueue = useCallback(async () => {
     if (!isSales) {
@@ -51,7 +51,6 @@ export function SyncProvider({ children }) {
     refreshQueue();
   }, [refreshQueue]);
 
-  // Eksekusi submit dengan dukungan otomatis fallback ke IndexedDB jika Sales offline
   const submitOrQueue = useCallback(async ({ endpoint, method = 'POST', payload, label, kind }) => {
     if (online) {
       return await apiRequest(endpoint, {
@@ -72,7 +71,6 @@ export function SyncProvider({ children }) {
     };
   }, [online, isSales, refreshQueue]);
 
-  // Helper kompatibilitas untuk pemanggilan enqueue(kind, payload) seperti di AuditMobile
   const enqueue = useCallback(async (kind, payload) => {
     if (!isSales) return null;
     const mapped = KIND_ENDPOINT_MAP[kind] || {
@@ -93,10 +91,11 @@ export function SyncProvider({ children }) {
   }, [isSales, refreshQueue]);
 
   const syncNow = useCallback(async () => {
-    if (!isSales || !navigator.onLine || syncing) return { synced: 0 };
+    if (!isSales || !navigator.onLine || syncingRef.current) return { synced: 0 };
     const items = await getAllOfflineQueue().catch(() => []);
     if (!items.length) return { synced: 0 };
 
+    syncingRef.current = true;
     setSyncing(true);
     let syncedCount = 0;
 
@@ -108,15 +107,20 @@ export function SyncProvider({ children }) {
         });
         await removeOfflineQueueItem(item.localId);
         syncedCount += 1;
-      } catch {
-        // Biarkan tetap di antrean IndexedDB jika server masih gagal
+      } catch (err) {
+        // Jika ditolak permanen oleh server (422 Unprocessable / 404), buang item rusak agar tidak loop 422
+        const status = err?.status ?? err?.response?.status;
+        if (status === 422 || status === 404) {
+          await removeOfflineQueueItem(item.localId).catch(() => {});
+        }
       }
     }
 
     await refreshQueue();
+    syncingRef.current = false;
     setSyncing(false);
     return { synced: syncedCount };
-  }, [isSales, syncing, refreshQueue]);
+  }, [isSales, refreshQueue]);
 
   useEffect(() => {
     if (online && isSales) {
@@ -130,6 +134,7 @@ export function SyncProvider({ children }) {
         online,
         isSales,
         queue,
+        pendingItems: queue,
         pendingCount: queue.length,
         syncing,
         enqueue,

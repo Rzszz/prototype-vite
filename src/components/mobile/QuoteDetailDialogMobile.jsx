@@ -21,10 +21,9 @@ import NoteRoundedIcon from '@mui/icons-material/NoteRounded';
 import ReceiptLongRoundedIcon from '@mui/icons-material/ReceiptLongRounded';
 import SendRoundedIcon from '@mui/icons-material/SendRounded';
 
-import { useAuth } from '../../store/AuthContext';
 import { useToast } from '../../components/ui/ToastProvider';
 import StatusChip from './StatusChipMobile';
-import { formatRupiah, todayISO } from '../../utils/helpers';
+import { formatRupiah, todayISO, TAX_RATE } from '../../utils/helpers';
 import { apiRequest, getServerErrorMessage } from '../../utils/api';
 import { fetchReferenceList } from '../../hooks/useApiResource';
 
@@ -51,15 +50,41 @@ const KV = ({ label, value }) => (
         fontWeight: 600,
         fontSize: '0.825rem',
         color: 'text.primary',
-        whiteSpace: 'nowrap',
-        overflow: 'hidden',
-        textOverflow: 'ellipsis',
+        wordBreak: 'break-word',
       }}
     >
       {value}
     </Typography>
   </Box>
 );
+
+function parseItemRow(i) {
+  const qty = Number(i?.kuantitas ?? i?.qty ?? i?.jumlah ?? 0);
+  const price = Number(i?.harga_satuan ?? i?.harga_unit ?? i?.harga ?? i?.price ?? 0);
+  const gross = Number(i?.subtotal_kotor) || qty * price;
+  const rawSubtotal = Number(i?.subtotal ?? i?.line ?? 0);
+
+  let discPct = Number(i?.diskon_persen ?? i?.persentase_diskon ?? i?.disc ?? 0);
+  let discNominal = Number(i?.diskon_nominal ?? i?.nilai_diskon ?? i?.diskon ?? i?.discAmount ?? 0);
+  let net = rawSubtotal;
+
+  if (gross > 0 && rawSubtotal > 0 && rawSubtotal < gross) {
+    discNominal = gross - rawSubtotal;
+    if (discPct === 0) {
+      discPct = Math.round((discNominal / gross) * 1000) / 10;
+    }
+  } else if (discPct > 0 && gross > 0) {
+    discNominal = Math.round(gross * (discPct / 100));
+    net = Math.max(0, gross - discNominal);
+  } else if (discNominal > 0 && gross > 0) {
+    discPct = Math.round((discNominal / gross) * 1000) / 10;
+    net = Math.max(0, gross - discNominal);
+  } else if (net === 0 && gross > 0) {
+    net = gross;
+  }
+
+  return { qty, price, gross, discPct, discNominal, net };
+}
 
 export default function QuoteDetailDialog({
   open,
@@ -69,7 +94,6 @@ export default function QuoteDetailDialog({
   salesActions = false,
   canApprove = false,
 }) {
-  const { user } = useAuth();
   const { toast } = useToast();
 
   const [quote, setQuote] = useState(null);
@@ -80,7 +104,6 @@ export default function QuoteDetailDialog({
   const [rejectOpen, setRejectOpen] = useState(false);
   const [reason, setReason] = useState('');
   const [reasonErr, setReasonErr] = useState('');
-  const isMobile = true;
 
   const loadQuote = useCallback(async () => {
     if (!quoteId) {
@@ -90,8 +113,8 @@ export default function QuoteDetailDialog({
     setLoading(true);
     try {
       const [qRes, bankList] = await Promise.all([
-        apiRequest(`/v1/penawaran/${quoteId}`),
-        fetchReferenceList('banks').catch(() => []),
+        apiRequest(`/v1/quotations/${quoteId}`),
+        fetchReferenceList('bank').catch(() => []),
       ]);
       setQuote(qRes?.data ?? qRes);
       setBanks(bankList);
@@ -116,35 +139,45 @@ export default function QuoteDetailDialog({
 
   if (!open) return null;
 
-  const validUntil = quote?.berlaku_sampai || quote?.berlaku_hingga;
+  const validUntil = String(quote?.masa_berlaku || quote?.berlaku_sampai || quote?.berlaku_hingga || '').slice(0, 10);
+  const quoteStatus = String(quote?.status || quote?.status_quotation || 'draft').toLowerCase();
   const effStatus = quote
-    ? (['sent', 'approved'].includes(quote.status) && validUntil && validUntil < todayISO()
+    ? (['sent', 'approved'].includes(quoteStatus) && validUntil && validUntil < todayISO()
         ? 'expired'
-        : quote.status)
+        : quoteStatus)
     : 'draft';
 
-  const items = Array.isArray(quote?.items)
-    ? quote.items
-    : Array.isArray(quote?.details)
-      ? quote.details
+  const rawItems = Array.isArray(quote?.details) && quote.details.length
+    ? quote.details
+    : Array.isArray(quote?.items)
+      ? quote.items
       : [];
+
+  const parsedItems = rawItems.map((i) => ({ raw: i, ...parseItemRow(i) }));
+  const maxDisc = parsedItems.reduce((m, x) => Math.max(m, x.discPct), 0);
 
   const isProspect = quote?.target_type === 'prospect' || Boolean(quote?.prospek_id);
   const targetName =
     quote?.customer_name ||
+    quote?.outlet?.nama_outlet ||
     quote?.outlet?.nama ||
+    quote?.prospek?.nama_prospek ||
     quote?.prospek?.nama ||
-    quote?.outlet_nama ||
     '-';
   const salesName = quote?.sales?.nama || quote?.sales_nama || '-';
-  const taxPct = Math.round((Number(quote?.tax_rate) || 0.11) * 100);
+  const taxRate = Number(quote?.tax_rate) || TAX_RATE;
+  const taxPct = Math.round(taxRate * 100);
 
   const payLabel = (q) => {
     if (!q) return '-';
     switch (q.metode_pembayaran) {
       case 'transfer': {
-        const b = banks.find((x) => String(x.id) === String(q.bank_id));
-        return b ? `Transfer — ${b.nama} (${b.no_rekening})` : 'Transfer Bank';
+        const b = banks.find((x) => String(x.id) === String(q.bank_id)) || q.bank;
+        if (!b) return 'Transfer Bank';
+        const namaBank = b.nama_bank || b.nama || 'Bank';
+        const noRek = b.nomor_rekening || b.no_rekening || '-';
+        const atasNama = b.atas_nama || b.atasNama || '';
+        return `Transfer — ${namaBank} (${noRek}${atasNama ? ` a.n. ${atasNama}` : ''})`;
       }
       case 'termin':
         return `Termin ${q.termin_hari || 14} hari`;
@@ -157,66 +190,92 @@ export default function QuoteDetailDialog({
     }
   };
 
-  const handleSend = async () => {
-    if (acting || !quote) return;
-    setActing(true);
-    try {
-      const res = await apiRequest(`/v1/penawaran/${quote.id}/send`, { method: 'POST' });
-      await loadQuote();
-      if (onChanged) onChanged();
-      toast(res?.message || 'Quotation berhasil dikirim ke pelanggan.', 'success');
-    } catch (err) {
-      toast(getServerErrorMessage(err, 'Gagal mengirim quotation.'), 'error');
-    } finally {
-      setActing(false);
-    }
-  };
+  const itemsGross = parsedItems.reduce((s, x) => s + x.gross, 0);
+  const itemsDisc = parsedItems.reduce((s, x) => s + x.discNominal, 0);
 
-  const handleApprove = async () => {
+  const subtotalKotor = itemsGross > 0 ? itemsGross : Number(quote?.subtotal ?? quote?.total_dpp ?? 0);
+  const diskonTotal = itemsGross > 0 ? itemsDisc : Number(quote?.diskon_total ?? quote?.total_diskon ?? quote?.discTotal ?? 0);
+  const subtotalBersih = Math.max(0, subtotalKotor - diskonTotal);
+  const nominalPpn = itemsGross > 0
+    ? Math.round(subtotalBersih * taxRate)
+    : Number(quote?.pajak ?? quote?.nominal_ppn ?? quote?.tax ?? Math.round(subtotalBersih * taxRate));
+  const grandTotal = itemsGross > 0
+    ? subtotalBersih + nominalPpn
+    : Number(quote?.grand_total ?? quote?.total ?? (subtotalBersih + nominalPpn));
+
+  const changeStatus = async (
+    nextStatus,
+    { extra = {}, okMsg, failMsg, toastType = 'success', after, endpoint } = {}
+  ) => {
     if (acting || !quote) return;
     setActing(true);
     try {
-      const res = await apiRequest(`/v1/penawaran/${quote.id}/approve`, {
-        method: 'POST',
-        body: JSON.stringify({ approved_by: user?.nama }),
+      const targetUrl = endpoint || `/v1/quotations/${quote.id}/status`;
+      const res = await apiRequest(targetUrl, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: nextStatus, ...extra }),
       });
+      if (after) after();
       await loadQuote();
       if (onChanged) onChanged();
-      toast(res?.message || 'Quotation berhasil disetujui.', 'success');
+      toast(res?.message || okMsg, toastType);
     } catch (err) {
-      toast(getServerErrorMessage(err, 'Gagal menyetujui quotation.'), 'error');
+      toast(getServerErrorMessage(err, failMsg), 'error');
     } finally {
       setActing(false);
     }
   };
 
-  const submitReject = async () => {
+  const handleSubmitToSupervisor = () =>
+    changeStatus('pending_approval', {
+      okMsg: 'Quotation berhasil diajukan ke Supervisor.',
+      failMsg: 'Gagal mengajukan quotation ke Supervisor.',
+    });
+
+  const handleSend = () =>
+    changeStatus('sent', {
+      okMsg: 'Quotation berhasil dikirim ke pelanggan.',
+      failMsg: 'Gagal mengirim quotation.',
+    });
+
+  const handleSpvApprove = () =>
+    changeStatus('approved', {
+      endpoint: `/v1/quotations/${quote.id}/approval`,
+      okMsg: 'Quotation berhasil disetujui oleh Supervisor.',
+      failMsg: 'Gagal menyetujui quotation.',
+    });
+
+  const handleOutletAccepted = () =>
+    changeStatus('accepted', {
+      okMsg: 'Quotation ditandai disetujui oleh outlet.',
+      failMsg: 'Gagal menandai quotation disetujui outlet.',
+    });
+
+  const submitReject = () => {
     const v = reason.trim();
-    if (!v) { setReasonErr('Alasan penolakan wajib diisi.'); return; }
-    if (v.length < 5) { setReasonErr('Alasan minimal 5 karakter.'); return; }
-
-    setActing(true);
-    try {
-      const res = await apiRequest(`/v1/penawaran/${quote.id}/reject`, {
-        method: 'POST',
-        body: JSON.stringify({ alasan_tolak: v, decided_by: user?.nama }),
-      });
-      setRejectOpen(false);
-      await loadQuote();
-      if (onChanged) onChanged();
-      toast(res?.message || 'Quotation ditolak.', 'warning');
-    } catch (err) {
-      toast(getServerErrorMessage(err, 'Gagal menolak quotation.'), 'error');
-    } finally {
-      setActing(false);
+    if (!v) {
+      setReasonErr('Alasan penolakan wajib diisi.');
+      return undefined;
     }
+    if (v.length < 5) {
+      setReasonErr('Alasan minimal 5 karakter.');
+      return undefined;
+    }
+    return changeStatus('rejected', {
+      endpoint: canApprove && effStatus === 'pending_approval' ? `/v1/quotations/${quote.id}/approval` : undefined,
+      extra: { catatan_penolakan: v },
+      okMsg: 'Quotation ditolak.',
+      failMsg: 'Gagal menolak quotation.',
+      toastType: 'warning',
+      after: () => setRejectOpen(false),
+    });
   };
 
   const handleConvertOrder = async () => {
     if (acting || !quote) return;
     setActing(true);
     try {
-      const res = await apiRequest(`/v1/penawaran/${quote.id}/convert-order`, { method: 'POST' });
+      const res = await apiRequest(`/v1/quotations/${quote.id}/convert-order`, { method: 'POST' });
       await loadQuote();
       if (onChanged) onChanged();
       toast(res?.message || 'Quotation berhasil dikonversi menjadi pesanan.', 'success');
@@ -239,49 +298,63 @@ export default function QuoteDetailDialog({
             m: { xs: 0, sm: 2 },
             width: { xs: '100%', sm: 'auto' },
             maxWidth: { xs: '100%', sm: 'md' },
-            borderRadius: { xs: 0, sm: 1 },
-            borderTop: '1px solid',
-            borderBottom: '1px solid',
-            borderLeft: { xs: 'none', sm: '1px solid' },
-            borderRight: { xs: 'none', sm: '1px solid' },
+            borderRadius: { xs: 0, sm: 2 },
             borderColor: 'divider',
-            boxShadow: { xs: 'none', sm: '0 12px 40px rgba(15,23,42,0.1)' },
           },
         }}
       >
-        <DialogTitle sx={{ fontWeight: 800, pr: isMobile ? 6 : 3, position: 'relative', pb: 1, px: { xs: 2, sm: 3 } }}>
+        <DialogTitle sx={{ fontWeight: 800, pr: 6, position: 'relative', pb: 1.5, px: { xs: 2, sm: 3 } }}>
           Detail Quotation
-          {isMobile && (
-            <IconButton
-              onClick={onClose}
-              size="small"
-              aria-label="Tutup"
-              sx={{ position: 'absolute', right: 12, top: 12, bgcolor: 'action.hover' }}
-            >
-              <CloseRoundedIcon fontSize="small" />
-            </IconButton>
-          )}
+          <IconButton
+            onClick={onClose}
+            size="small"
+            aria-label="Tutup"
+            sx={{ position: 'absolute', right: 12, top: 12, bgcolor: 'action.hover' }}
+          >
+            <CloseRoundedIcon fontSize="small" />
+          </IconButton>
         </DialogTitle>
 
-        <DialogContent dividers sx={{ overflowX: 'hidden', px: { xs: 1.5, sm: 3 }, py: { xs: 2, sm: 3 } }}>
+        <DialogContent dividers sx={{ overflowX: 'hidden', px: { xs: 2, sm: 3 }, py: { xs: 2, sm: 2.5 } }}>
           {loading || !quote ? (
-            <Box sx={{ py: 6, textAlign: 'center' }}><CircularProgress size={28} /></Box>
+            <Box sx={{ py: 6, textAlign: 'center' }}>
+              <CircularProgress size={28} />
+            </Box>
           ) : (
             <>
+              {effStatus === 'draft' && (
+                <Alert severity="info" sx={{ mb: 2, borderRadius: 1.5 }}>
+                  Quotation masih draft — klik <b>Ajukan ke Supervisor</b> untuk meminta persetujuan.
+                </Alert>
+              )}
               {effStatus === 'pending_approval' && (
-                <Alert severity="warning" sx={{ mb: 2, borderRadius: 1 }}>
-                  Diskon melebihi batas wewenang sales — menunggu <b>persetujuan Supervisor</b> sebelum dapat dikirim ke pelanggan.
+                <Alert severity="warning" sx={{ mb: 2, borderRadius: 1.5 }}>
+                  Menunggu <b>persetujuan Supervisor</b> sebelum dapat dikirim ke pelanggan.
+                </Alert>
+              )}
+              {effStatus === 'approved' && (
+                <Alert severity="info" icon={<CheckCircleRoundedIcon fontSize="small" />} sx={{ mb: 2, borderRadius: 1.5 }}>
+                  Disetujui Supervisor — silakan <b>Kirim Penawaran ke Pelanggan</b> untuk mendapatkan persetujuan outlet.
+                </Alert>
+              )}
+              {effStatus === 'sent' && (
+                <Alert severity="info" sx={{ mb: 2, borderRadius: 1.5 }}>
+                  Penawaran telah dikirim ke pelanggan — tandai hasil keputusan outlet di bawah.
                 </Alert>
               )}
               {effStatus === 'expired' && (
-                <Alert severity="warning" sx={{ mb: 2, borderRadius: 1 }}>
+                <Alert severity="warning" sx={{ mb: 2, borderRadius: 1.5 }}>
                   Masa berlaku quotation ini telah berakhir pada <b>{validUntil}</b>.
                 </Alert>
               )}
-              {(effStatus === 'approved' || effStatus === 'accepted') && (
-                <Alert severity="success" icon={<CheckCircleRoundedIcon fontSize="small" />} sx={{ mb: 2, borderRadius: 1 }}>
-                  Penawaran telah disetujui
-                  {quote.pesanan_id ? ' dan sudah dikonversi menjadi pesanan.' : ' — siap dikirim atau dikonversi langsung menjadi Order.'}
+              {effStatus === 'accepted' && (
+                <Alert severity="success" icon={<CheckCircleRoundedIcon fontSize="small" />} sx={{ mb: 2, borderRadius: 1.5 }}>
+                  Penawaran telah <b>disetujui outlet</b> — siap dikonversi menjadi Pesanan (Order).
+                </Alert>
+              )}
+              {effStatus === 'converted' && (
+                <Alert severity="success" icon={<CheckCircleRoundedIcon fontSize="small" />} sx={{ mb: 2, borderRadius: 1.5 }}>
+                  Quotation ini telah dikonversi menjadi Sales Order.
                 </Alert>
               )}
 
@@ -294,35 +367,38 @@ export default function QuoteDetailDialog({
                   mb: 3,
                 }}
               >
-                <KV label="No. Quotation" value={quote.nomor_penawaran || quote.nomor_quotation || '-'} />
-                <KV label="Status Penawaran" value={<StatusChip kind="quote" status={effStatus} />} />
-                <KV label="Tanggal Dibuat" value={quote.tanggal || '-'} />
-                <KV label="Berlaku Sampai" value={validUntil || '-'} />
+                <KV label="No. Quotation" value={quote.nomor_quotation || quote.nomor_penawaran || '-'} />
+                <KV label="Status Dokumen" value={<StatusChip kind="quote" status={effStatus} />} />
+                <KV label="Tanggal Terbit" value={String(quote.tanggal_quotation || quote.tanggal || '-').slice(0, 10)} />
+                <KV label="Masa Berlaku" value={validUntil ? `s.d. ${validUntil}` : '-'} />
                 <KV label="Sales Lapangan" value={salesName} />
-                <KV label="Metode Pembayaran" value={payLabel(quote)} />
+                <KV label="Syarat Pembayaran" value={payLabel(quote)} />
                 <KV
                   label={isProspect ? 'Calon Mitra (Prospek)' : 'Outlet Tujuan'}
                   value={targetName}
                 />
+                <KV label="Diskon Maksimal" value={`${maxDisc}%`} />
                 {quote.kode_verifikasi && <KV label="Kode Verifikasi" value={quote.kode_verifikasi} />}
-                {quote.alasan_tolak && <KV label="Alasan Ditolak" value={quote.alasan_tolak} />}
+                {(quote.alasan_tolak || quote.catatan_penolakan) && (
+                  <KV label="Alasan Ditolak" value={quote.alasan_tolak || quote.catatan_penolakan} />
+                )}
               </Box>
 
               <Typography variant="subtitle2" fontWeight={800} sx={{ mb: 1.25, fontSize: '0.85rem' }}>
-                Rincian Produk Penawaran ({items.length} item)
+                Rincian Produk Dipesan ({parsedItems.length} item)
               </Typography>
 
               <Stack spacing={1} sx={{ mb: 2 }}>
-                {items.map((i, idx) => {
-                  const disc = Number(i.diskon_persen ?? i.disc) || 0;
+                {parsedItems.map(({ raw: i, qty, price, gross, discPct, net }, idx) => {
                   const pcsPerUnit = Number(i.pcs_per_unit) || 1;
-                  const baseQty = Number(i.base_qty) || (Number(i.qty) || 0) * pcsPerUnit;
+                  const baseQty = Number(i.base_qty) || qty * pcsPerUnit;
+                  const satuanLabel = i.satuan?.kode_satuan || (typeof i.satuan === 'string' ? i.satuan : i.unit) || 'pcs';
                   return (
                     <Box
                       key={i.produk_id || i.id || idx}
                       sx={{
-                        p: 1.25,
-                        borderRadius: 1,
+                        p: 1.5,
+                        borderRadius: 1.5,
                         border: '1px solid',
                         borderColor: 'divider',
                         bgcolor: 'background.paper',
@@ -330,25 +406,37 @@ export default function QuoteDetailDialog({
                     >
                       <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1} sx={{ mb: 0.5 }}>
                         <Typography fontWeight={750} fontSize={13.5} noWrap sx={{ flex: 1 }}>
-                          {i.nama_produk || i.produk?.nama || i.name}
+                          {i.produk?.nama_produk || i.nama_produk || i.produk?.nama || i.name}
                         </Typography>
-                        <Typography
-                          variant="body2"
-                          fontWeight={800}
-                          sx={{ fontVariantNumeric: 'tabular-nums', color: 'primary.main', flexShrink: 0 }}
-                        >
-                          {formatRupiah(i.subtotal ?? i.line)}
-                        </Typography>
+                        <Box sx={{ textAlign: 'right', flexShrink: 0 }}>
+                          {discPct > 0 && (
+                            <Typography
+                              variant="caption"
+                              color="text.secondary"
+                              sx={{ textDecoration: 'line-through', mr: 0.75, fontVariantNumeric: 'tabular-nums' }}
+                            >
+                              {formatRupiah(gross)}
+                            </Typography>
+                          )}
+                          <Typography
+                            component="span"
+                            variant="body2"
+                            fontWeight={800}
+                            sx={{ fontVariantNumeric: 'tabular-nums', color: 'primary.main' }}
+                          >
+                            {formatRupiah(net)}
+                          </Typography>
+                        </Box>
                       </Stack>
                       <Stack direction="row" justifyContent="space-between" alignItems="center">
                         <Typography variant="caption" color="text.secondary" sx={{ fontVariantNumeric: 'tabular-nums' }}>
-                          {i.qty} {i.satuan || i.unit} × {formatRupiah(i.harga_satuan ?? i.price)}
+                          {qty} {satuanLabel} × {formatRupiah(price)}
                           {pcsPerUnit > 1 ? ` (${baseQty} pcs)` : ''}
                         </Typography>
-                        {disc > 0 && (
+                        {discPct > 0 && (
                           <Chip
                             size="small"
-                            label={`Disc ${disc}%`}
+                            label={`Disc ${discPct}%`}
                             color="warning"
                             sx={{ height: 20, fontSize: '0.675rem', fontWeight: 700, borderRadius: '4px' }}
                           />
@@ -362,67 +450,57 @@ export default function QuoteDetailDialog({
               <Box
                 sx={{
                   display: 'grid',
-                  gridTemplateColumns: '1fr',
-                  gap: 1.25,
-                  p: 1.5,
-                  borderRadius: 1,
+                  gridTemplateColumns: { xs: '1fr 1fr', sm: 'repeat(4, 1fr)' },
+                  gap: 1.5,
+                  p: 1.75,
+                  borderRadius: 1.5,
                   bgcolor: 'action.hover',
                   border: '1px solid',
                   borderColor: 'divider',
                   mb: 2,
                 }}
               >
-                {(quote.diskon_total || quote.discTotal || 0) > 0 && (
-                  <>
-                    <Box>
-                      <Typography variant="caption" color="text.secondary" fontWeight={700} display="block">SUBTOTAL KOTOR</Typography>
-                      <Typography variant="body2" fontWeight={700}>{formatRupiah(quote.subtotal || 0)}</Typography>
-                    </Box>
-                    <Box>
-                      <Typography variant="caption" color="warning.dark" fontWeight={700} display="block">TOTAL DISKON</Typography>
-                      <Typography variant="body2" fontWeight={700} color="warning.dark">
-                        -{formatRupiah(quote.diskon_total ?? quote.discTotal)}
-                      </Typography>
-                    </Box>
-                  </>
-                )}
                 <Box>
-                  <Typography variant="caption" color="text.secondary" fontWeight={700} display="block">SUBTOTAL BERSIH</Typography>
-                  <Typography variant="body2" fontWeight={700}>
-                    {formatRupiah(quote.total_setelah_diskon ?? quote.subtotal ?? 0)}
+                  <Typography variant="caption" color="text.secondary" fontWeight={700} display="block">SUBTOTAL</Typography>
+                  <Typography variant="body2" fontWeight={800}>{formatRupiah(subtotalKotor)}</Typography>
+                </Box>
+                <Box>
+                  <Typography variant="caption" color="text.secondary" fontWeight={700} display="block">DISKON</Typography>
+                  <Typography variant="body2" fontWeight={800} color="warning.dark">
+                    - {formatRupiah(diskonTotal)}
                   </Typography>
                 </Box>
                 <Box>
                   <Typography variant="caption" color="text.secondary" fontWeight={700} display="block">PPN {taxPct}%</Typography>
-                  <Typography variant="body2" fontWeight={700}>{formatRupiah(quote.pajak ?? quote.tax ?? 0)}</Typography>
+                  <Typography variant="body2" fontWeight={800}>{formatRupiah(nominalPpn)}</Typography>
                 </Box>
                 <Box>
-                  <Typography variant="caption" color="primary.main" fontWeight={800} display="block">TOTAL PENAWARAN</Typography>
+                  <Typography variant="caption" color="primary.main" fontWeight={800} display="block">TOTAL ORDER</Typography>
                   <Typography variant="subtitle1" fontWeight={850} color="primary.main" sx={{ lineHeight: 1.2 }}>
-                    {formatRupiah(quote.total || 0)}
+                    {formatRupiah(grandTotal)}
                   </Typography>
                 </Box>
               </Box>
 
               {quote.catatan && (
-                <Alert severity="info" sx={{ mt: 1.5, borderRadius: 1 }} icon={<NoteRoundedIcon fontSize="small" />}>
+                <Alert severity="info" sx={{ mt: 1.5, borderRadius: 1.5 }} icon={<NoteRoundedIcon fontSize="small" />}>
                   <b>Catatan:</b> {quote.catatan}
                 </Alert>
               )}
               {quote.syarat_ketentuan && (
-                <Alert severity="info" sx={{ mt: 1, borderRadius: 1 }} icon={<NoteRoundedIcon fontSize="small" />}>
+                <Alert severity="info" sx={{ mt: 1, borderRadius: 1.5 }} icon={<NoteRoundedIcon fontSize="small" />}>
                   <b>Syarat &amp; Ketentuan:</b> {quote.syarat_ketentuan}
                 </Alert>
               )}
-              <Alert severity="info" sx={{ mt: 1.5, borderRadius: 1 }} icon={<LockRoundedIcon fontSize="small" />}>
-                Harga penawaran bersifat <b>snapshot</b> selama masa berlaku dokumen.
+              <Alert severity="info" sx={{ mt: 1.5, borderRadius: 1.5 }} icon={<LockRoundedIcon fontSize="small" />}>
+                Harga bersifat <b>snapshot</b> saat dokumen dibuat — perubahan katalog di kemudian hari tidak mengubah nilai dokumen ini.
               </Alert>
             </>
           )}
         </DialogContent>
 
         {quote && (
-          <DialogActions sx={{ flexDirection: 'column', alignItems: 'stretch', gap: 1, p: 2, px: { xs: 1.5, sm: 3 } }}>
+          <DialogActions sx={{ flexDirection: 'column', alignItems: 'stretch', gap: 1, p: 2, px: { xs: 2, sm: 3 } }}>
             {canApprove && effStatus === 'pending_approval' && (
               <>
                 <Button
@@ -430,7 +508,7 @@ export default function QuoteDetailDialog({
                   color="success"
                   disabled={acting}
                   startIcon={<CheckCircleRoundedIcon />}
-                  onClick={handleApprove}
+                  onClick={handleSpvApprove}
                 >
                   {acting ? 'Memproses…' : 'Setujui Diskon Quotation'}
                 </Button>
@@ -451,7 +529,20 @@ export default function QuoteDetailDialog({
                 variant="contained"
                 disabled={acting}
                 startIcon={<SendRoundedIcon />}
+                onClick={handleSubmitToSupervisor}
+                sx={{ fontWeight: 700, py: 1.1 }}
+              >
+                {acting ? 'Mengajukan…' : 'Ajukan ke Supervisor'}
+              </Button>
+            )}
+
+            {(salesActions || !canApprove) && effStatus === 'approved' && (
+              <Button
+                variant="contained"
+                disabled={acting}
+                startIcon={<SendRoundedIcon />}
                 onClick={handleSend}
+                sx={{ fontWeight: 700, py: 1.1 }}
               >
                 {acting ? 'Mengirim…' : 'Kirim Penawaran ke Pelanggan'}
               </Button>
@@ -464,7 +555,7 @@ export default function QuoteDetailDialog({
                   color="success"
                   disabled={acting}
                   startIcon={<CheckCircleRoundedIcon />}
-                  onClick={handleApprove}
+                  onClick={handleOutletAccepted}
                 >
                   Tandai Disetujui Outlet
                 </Button>
@@ -500,10 +591,10 @@ export default function QuoteDetailDialog({
         onClose={() => !acting && setRejectOpen(false)}
         maxWidth="xs"
         fullWidth
-        PaperProps={{ sx: { borderRadius: 1 } }}
+        PaperProps={{ sx: { borderRadius: 1.5 } }}
       >
         <DialogTitle sx={{ fontWeight: 800 }}>
-          Penolakan Quotation — {quote?.nomor_penawaran || quote?.nomor_quotation}
+          Penolakan Quotation — {quote?.nomor_quotation || quote?.nomor_penawaran}
         </DialogTitle>
         <DialogContent dividers sx={{ overflowX: 'hidden' }}>
           <TextField

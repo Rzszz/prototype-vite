@@ -41,6 +41,26 @@ import { openInvoicePdf, shareInvoiceWhatsApp } from '../../utils/invoicePdf';
 import { apiRequest, getServerErrorMessage } from '../../utils/api';
 import { fetchReferenceList } from '../../hooks/useApiResource';
 
+const DELIVERED_STORAGE_KEY = 'sfa_delivered_invoices_v1';
+
+function readDeliveredCache() {
+  try {
+    return JSON.parse(localStorage.getItem(DELIVERED_STORAGE_KEY) || '{}');
+  } catch {
+    return {};
+  }
+}
+
+function writeDeliveredCache(id, info) {
+  try {
+    const prev = readDeliveredCache();
+    prev[String(id)] = info;
+    localStorage.setItem(DELIVERED_STORAGE_KEY, JSON.stringify(prev));
+  } catch {
+    /* Abaikan jika storage penuh */
+  }
+}
+
 export default function BillingMobile() {
   const { user } = useAuth();
   const { toast } = useToast();
@@ -52,6 +72,7 @@ export default function BillingMobile() {
   const [banks, setBanks] = useState([]);
   const [produkList, setProdukList] = useState([]);
   const [companyList, setCompanyList] = useState([]);
+  const [deliveredCache, setDeliveredCache] = useState(() => readDeliveredCache());
   const [loading, setLoading] = useState(true);
   const [deliveringId, setDeliveringId] = useState(null);
 
@@ -66,9 +87,9 @@ export default function BillingMobile() {
     try {
       const [invList, outList, sList, bList, pList, cList] = await Promise.all([
         fetchReferenceList('invoices').catch(() => []),
-        fetchReferenceList('outlets').catch(() => []),
+        fetchReferenceList('outlet').catch(() => []),
         fetchReferenceList('sales').catch(() => []),
-        fetchReferenceList('banks').catch(() => []),
+        fetchReferenceList('bank').catch(() => []),
         fetchReferenceList('produk').catch(() => []),
         fetchReferenceList('perusahaan').catch(() => []),
       ]);
@@ -78,6 +99,7 @@ export default function BillingMobile() {
       setBanks(bList);
       setProdukList(pList);
       setCompanyList(cList);
+      setDeliveredCache(readDeliveredCache());
     } catch (err) {
       toast(getServerErrorMessage(err, 'Gagal memuat data tagihan dari server.'), 'error');
     } finally {
@@ -90,38 +112,70 @@ export default function BillingMobile() {
   }, [loadData]);
 
   const isCancelled = (i) =>
-    String(i?.status_dokumen || i?.status || '').toLowerCase() === 'batal' ||
-    String(i?.status || '').toLowerCase() === 'dibatalkan';
+    ['batal', 'dibatalkan', 'cancelled'].includes(
+      String(i?.status_dokumen || i?.status || '').toLowerCase()
+    );
+
   const isPaid = (i) =>
-    String(i?.status_pembayaran || i?.status || '').toLowerCase() === 'lunas';
-  const totalOf = (i) => Number(i?.total_tagihan ?? i?.total ?? 0);
-  const noOf = (i) => i?.no_invoice || i?.nomor_invoice || i?.no || '-';
-  const dateOf = (i) => i?.tanggal_terbit || i?.tanggal || i?.date || '-';
-  const dueOf = (i) => i?.jatuh_tempo || i?.jatuhTempo || null;
+    ['lunas', 'paid'].includes(
+      String(i?.status_pembayaran || i?.status || '').toLowerCase()
+    );
+
+  const totalOf = (i) => Number(i?.grand_total ?? i?.total_tagihan ?? i?.total ?? 0);
+  const noOf = (i) => i?.nomor_invoice || i?.no_invoice || i?.no || '-';
+  const dateOf = (i) => String(i?.tanggal_terbit || i?.tanggal || i?.date || '').slice(0, 10) || '-';
+  const dueOf = (i) => (i?.jatuh_tempo || i?.jatuhTempo ? String(i?.jatuh_tempo || i?.jatuhTempo).slice(0, 10) : null);
   const metodeOf = (i) => String(i?.metode_pembayaran || i?.metodePembayaran || 'Cash').toLowerCase();
 
   const orderNoOf = (i) =>
     i?.orderNo ||
+    i?.order?.nomor_order ||
     i?.pesanan?.nomor_pesanan ||
     i?.order?.no_order ||
     i?.nomor_pesanan ||
+    i?.order_id ||
     '-';
+
+  const getDeliveryState = (inv) => {
+    if (!inv) return { delivered: false, at: '-', by: 'Sales' };
+    const cached = deliveredCache[String(inv.id)];
+    const serverDelivered = Boolean(inv.faktur_delivered ?? inv.fakturDelivered);
+    if (serverDelivered) {
+      return {
+        delivered: true,
+        at: inv.faktur_delivered_at || inv.fakturDeliveredAt || cached?.at || '-',
+        by: inv.faktur_delivered_by || inv.fakturDeliveredBy || cached?.by || 'Sales',
+      };
+    }
+    if (cached?.delivered) {
+      return {
+        delivered: true,
+        at: cached.at || '-',
+        by: cached.by || 'Sales',
+      };
+    }
+    return { delivered: false, at: '-', by: 'Sales' };
+  };
 
   const paidOf = (i) => {
     if (!i) return 0;
     const total = totalOf(i);
     if (isPaid(i)) return total;
+    if (i.sisa_tagihan != null) {
+      return Math.max(0, total - Number(i.sisa_tagihan));
+    }
     if (i.jumlah_terbayar != null) return Number(i.jumlah_terbayar) || 0;
     const rows = Array.isArray(i.pembayaran) ? i.pembayaran : [];
     if (rows.length > 0) {
       return rows
-        .filter((p) => String(p.status || 'Lunas').toLowerCase() === 'lunas')
-        .reduce((s, p) => s + (Number(p.nominal) || 0), 0);
+        .filter((p) => ['lunas', 'paid'].includes(String(p.status || 'Lunas').toLowerCase()))
+        .reduce((s, p) => s + (Number(p.jumlah_bayar ?? p.nominal) || 0), 0);
     }
     return 0;
   };
 
-  const salesProfile = salesList.find((s) => String(s.id) === String(user?.sales_id));
+  const salesId = user?.sales_id ?? user?.salesId;
+  const salesProfile = salesList.find((s) => String(s.id) === String(salesId));
   const areaOutletIds = useMemo(
     () =>
       new Set(
@@ -138,21 +192,38 @@ export default function BillingMobile() {
         .filter(
           (i) =>
             areaOutletIds.has(String(i.outlet_id)) ||
-            String(i.sales_id) === String(user?.sales_id)
+            String(i.sales_id) === String(salesId)
         )
         .reverse(),
-    [invoices, areaOutletIds, user?.sales_id]
+    [invoices, areaOutletIds, salesId]
   );
 
-  const outletOf = (id) => outlets.find((o) => String(o.id) === String(id)) || {};
+  const outletOf = (invOrId) => {
+    if (invOrId && typeof invOrId === 'object') {
+      if (invOrId.outlet) return invOrId.outlet;
+      return outlets.find((o) => String(o.id) === String(invOrId.outlet_id)) || {};
+    }
+    return outlets.find((o) => String(o.id) === String(invOrId)) || {};
+  };
+
+  const outletLabel = (invOrId) => {
+    const o = outletOf(invOrId);
+    return o.nama_outlet || o.nama || o.name || '-';
+  };
+
   const isOverdue = (i) => !isPaid(i) && !isCancelled(i) && Boolean(dueOf(i) && dueOf(i) < today);
 
   const syaratLabel = (i) => {
     const m = metodeOf(i);
+    if (Array.isArray(i?.banks) && i.banks.length > 0) {
+      return `Transfer — ${i.banks[0].nama_bank || i.banks[0].nama || 'Bank'}`;
+    }
     switch (m) {
-      case 'transfer': {
-        const b = banks.find((x) => String(x.id) === String(i.bank_id));
-        return b ? `Transfer — ${b.nama}` : 'Transfer Bank';
+      case 'transfer':
+      case 'transfer bank': {
+        const b = i?.bank || banks.find((x) => String(x.id) === String(i.bank_id));
+        const bName = b?.nama_bank || b?.nama;
+        return bName ? `Transfer — ${bName}` : 'Transfer Bank';
       }
       case 'termin':
         return `Termin ${i.termin_hari || 14} hari`;
@@ -161,7 +232,7 @@ export default function BillingMobile() {
       case 'konsinyasi':
         return 'Konsinyasi';
       default:
-        return 'Tunai (COD)';
+        return i?.metode_pembayaran || 'Tunai (COD)';
     }
   };
 
@@ -173,7 +244,7 @@ export default function BillingMobile() {
       if (statusFilter === 'lunas' && !isPaid(i)) return false;
       if (statusFilter === 'dibatalkan' && !isCancelled(i)) return false;
       if (term) {
-        const outName = outletOf(i.outlet_id).nama || outletOf(i.outlet_id).name || '';
+        const outName = outletLabel(i);
         if (!`${noOf(i)} ${orderNoOf(i)} ${outName}`.toLowerCase().includes(term)) return false;
       }
       return true;
@@ -196,11 +267,20 @@ export default function BillingMobile() {
         ? detailInvoice.items
         : [];
     return rel.map((it) => {
-      const prod = produkList.find((p) => String(p.id) === String(it.produk_id)) || {};
+      const prod = it.produk || produkList.find((p) => String(p.id) === String(it.produk_id)) || {};
+      const qty = Number(it.kuantitas ?? it.qty ?? 0);
+      const harga = Number(it.harga_satuan ?? it.harga ?? 0);
       return {
         ...it,
-        nama_produk: it.nama_produk || prod.nama || '-',
-        satuan_nama: it.satuan || it.satuan_nama || prod.satuan || 'pcs',
+        qty,
+        nama_produk: it.nama_produk || prod.nama_produk || prod.nama || '-',
+        satuan_nama:
+          it.satuan?.kode_satuan ||
+          (typeof it.satuan === 'string' ? it.satuan : it.satuan_nama) ||
+          prod.satuan_dasar?.kode_satuan ||
+          prod.satuan ||
+          'pcs',
+        subtotal: Number(it.subtotal ?? harga * qty),
       };
     });
   }, [detailInvoice, produkList]);
@@ -217,17 +297,23 @@ export default function BillingMobile() {
   );
 
   const markInvoiceDelivered = async (inv) => {
+    if (!inv || deliveringId === inv.id) return;
     setDeliveringId(inv.id);
+    const stamp = nowStamp();
+    const actor = user?.nama || user?.name || 'Sales';
+
     try {
-      const stamp = nowStamp();
-      const res = await apiRequest(`/v1/invoices/${inv.id}`, {
+      const res = await apiRequest(`/v1/invoices/${inv.id}/deliver`, {
         method: 'PATCH',
         body: JSON.stringify({
           faktur_delivered: true,
           faktur_delivered_at: stamp,
-          faktur_delivered_by: user.nama,
+          faktur_delivered_by: actor,
         }),
       });
+
+      writeDeliveredCache(inv.id, { delivered: true, at: stamp, by: actor });
+      setDeliveredCache(readDeliveredCache());
       await loadData();
       toast(res?.message || `Faktur ${noOf(inv)} ditandai telah diserahkan ke pelanggan.`, 'success');
     } catch (err) {
@@ -236,6 +322,8 @@ export default function BillingMobile() {
       setDeliveringId(null);
     }
   };
+
+  const detailDelivery = getDeliveryState(detailInvoice);
 
   return (
     <Stack spacing={1.5} sx={{ pb: 4 }}>
@@ -316,10 +404,9 @@ export default function BillingMobile() {
         </Box>
       ) : filtered.length ? (
         filtered.map((inv) => {
-          const outlet = outletOf(inv.outlet_id);
           const sisa = Math.max(0, totalOf(inv) - paidOf(inv));
           const over = isOverdue(inv);
-          const delivered = Boolean(inv.faktur_delivered ?? inv.fakturDelivered);
+          const delivery = getDeliveryState(inv);
           const chipStatus = isPaid(inv)
             ? 'yes'
             : isCancelled(inv)
@@ -355,14 +442,14 @@ export default function BillingMobile() {
                       <StatusChip kind="paid" status={chipStatus} />
                     </Stack>
                     <Typography fontWeight={700} fontSize={12} noWrap sx={{ mt: 0.2 }}>
-                      {outlet.nama || outlet.name || '-'}
+                      {outletLabel(inv)}
                     </Typography>
                     <Typography variant="caption" color="text.secondary" display="block" noWrap sx={{ fontSize: 9.5 }}>
                       {syaratLabel(inv)} • Jatuh tempo: {dueOf(inv) || 'Sesuai angsuran'}
                     </Typography>
                     <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mt: 0.6 }}>
-                      <Typography variant="caption" color={delivered ? 'success.main' : 'text.secondary'} fontWeight={600} sx={{ fontSize: 10 }}>
-                        {delivered ? '✓ Faktur diserahkan' : 'Faktur belum diserahkan'}
+                      <Typography variant="caption" color={delivery.delivered ? 'success.main' : 'text.secondary'} fontWeight={600} sx={{ fontSize: 10 }}>
+                        {delivery.delivered ? '✓ Faktur diserahkan' : 'Faktur belum diserahkan'}
                       </Typography>
                       <Typography fontWeight={800} fontSize={11.5} color={isPaid(inv) ? 'success.main' : 'text.primary'}>
                         {isPaid(inv) ? formatRupiah(totalOf(inv)) : `Sisa ${formatRupiah(sisa)}`}
@@ -393,8 +480,8 @@ export default function BillingMobile() {
             <Stack spacing={1.25}>
               <Box sx={{ border: '1px solid', borderColor: 'divider', borderRadius: 1, overflow: 'hidden' }}>
                 {[
-                  { l: 'Outlet', v: outletOf(detailInvoice.outlet_id).nama || outletOf(detailInvoice.outlet_id).name || '-' },
-                  { l: 'No. Order', v: orderNoOf(detailInvoice) },
+                  { l: 'Outlet', v: outletLabel(detailInvoice) },
+                  { l: 'No. Order', v: String(orderNoOf(detailInvoice)) },
                   { l: 'Tanggal Terbit', v: dateOf(detailInvoice) },
                   { l: 'Jatuh Tempo', v: dueOf(detailInvoice) || 'Sesuai jadwal angsuran' },
                   { l: 'Metode Bayar', v: syaratLabel(detailInvoice) },
@@ -408,8 +495,8 @@ export default function BillingMobile() {
                   },
                   {
                     l: 'Status Faktur Fisik',
-                    v: (detailInvoice.faktur_delivered ?? detailInvoice.fakturDelivered)
-                      ? `Diserahkan (${detailInvoice.faktur_delivered_at || detailInvoice.fakturDeliveredAt || '-'})`
+                    v: detailDelivery.delivered
+                      ? `Diserahkan (${detailDelivery.at})`
                       : 'Belum diserahkan ke toko',
                   },
                 ].map((row, idx, arr) => (
@@ -459,7 +546,7 @@ export default function BillingMobile() {
                 </Table>
               </Box>
 
-              {!(detailInvoice.faktur_delivered ?? detailInvoice.fakturDelivered) ? (
+              {!detailDelivery.delivered ? (
                 <Button
                   variant="contained"
                   color="primary"
@@ -474,7 +561,7 @@ export default function BillingMobile() {
                 </Button>
               ) : (
                 <Alert severity="success" icon={<CheckCircleRoundedIcon fontSize="small" />} sx={{ py: 0.4 }}>
-                  Faktur telah diserahkan oleh <b>{detailInvoice.faktur_delivered_by || detailInvoice.fakturDeliveredBy || 'Sales'}</b> pada {detailInvoice.faktur_delivered_at || detailInvoice.fakturDeliveredAt}.
+                  Faktur telah diserahkan oleh <b>{detailDelivery.by}</b> pada {detailDelivery.at}.
                 </Alert>
               )}
             </Stack>

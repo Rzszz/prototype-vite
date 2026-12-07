@@ -32,6 +32,7 @@ export function normalizeRecord(table, r) {
         telepon: r.kontak || r.telepon || '',
         kategori: r.kategori_outlet || r.kategori || '',
         area_id: r.area_kerja_id ?? r.area_id ?? '',
+        sales_id: r.penanggung_jawab_sales_id ?? r.sales_id ?? '',
         lat: Number(r.latitude ?? r.lat ?? 0),
         lng: Number(r.longitude ?? r.lng ?? 0),
         status,
@@ -48,14 +49,19 @@ export function normalizeRecord(table, r) {
         status,
       };
     case 'gudang':
-      return { ...r, kode: r.kode_gudang || r.kode || '', nama: r.nama_gudang || r.nama || '', status };
+      return {
+        ...r,
+        kode: r.kode_gudang || r.kode || '',
+        nama: r.nama_gudang || r.nama || '',
+        is_utama: r.is_utama ? '1' : '0',
+        status,
+      };
     case 'supervisors':
     case 'supervisor':
       return {
         ...r,
         telepon: r.kontak || r.telepon || '',
-        area_label: r.penanggung_jawab_area || '',
-        area_id: r.area_kerja_id ?? r.area_id ?? r.area_id_tanggung_jawab ?? '',
+        penanggung_jawab_area: r.penanggung_jawab_area || '',
         status,
       };
     case 'sales':
@@ -89,6 +95,10 @@ export function normalizeRecord(table, r) {
         pemilik: r.nama_pemilik || r.pemilik || '',
         telepon: r.kontak || r.telepon || '',
         area_id: r.area_kerja_id ?? r.area_id ?? '',
+        sales_id: r.penanggung_jawab_sales_id ?? r.sales_id ?? '',
+        kategori_id: r.kategori_prospek_id ?? r.kategori_id ?? '',
+        lat: r.latitude ?? r.lat ?? null,
+        lng: r.longitude ?? r.lng ?? null,
         status,
       };
     case 'jenis_tugas':
@@ -140,85 +150,144 @@ export function normalizeRecord(table, r) {
 }
 
 /**
- * Mengubah payload form UI frontend menjadi nama kolom yang diharapkan FormRequest Laravel
+ * Mengubah payload form UI frontend menjadi nama kolom yang diharapkan FormRequest Laravel.
+ * Selalu prioritaskan field hasil edit UI (alias) di depan field lama dari server agar tidak tertimpa nilai lama.
  */
 export function toApiPayload(table, payload) {
   const p = { ...payload };
 
   switch (table) {
+    case 'produk':
+      return {
+        ...p,
+        kode_produk: p.sku ?? p.kode_produk,
+        nama_produk: p.nama ?? p.nama_produk,
+        kategori_id: p.kategori_id ?? p.kategori_produk_id,
+        satuan_dasar_id: p.satuan_id ?? p.satuan_dasar_id,
+        is_active: p.is_active !== undefined ? p.is_active : p.status !== 'inactive',
+      };
+    case 'kategori_produk':
+      return {
+        ...p,
+        kode_kategori: p.kode ?? p.kode_kategori,
+        nama_kategori: p.nama ?? p.nama_kategori,
+        is_active: p.is_active !== undefined ? p.is_active : p.status !== 'inactive',
+      };
+    case 'satuan_produk':
+    case 'satuan':
+      return {
+        ...p,
+        kode_satuan: p.kode ?? p.kode_satuan,
+        nama_satuan: p.nama ?? p.nama_satuan,
+        is_active: p.is_active !== undefined ? p.is_active : p.status !== 'inactive',
+      };
     case 'bank':
       return {
         ...p,
-        nama_bank: p.nama_bank ?? p.nama,
-        atas_nama_rekening: p.atas_nama_rekening ?? p.atas_nama,
+        nama_bank: p.nama ?? p.nama_bank,
+        atas_nama_rekening: p.atas_nama ?? p.atas_nama_rekening,
+        is_active: p.is_active !== undefined ? p.is_active : p.status !== 'inactive',
       };
     case 'perusahaan':
       return {
         ...p,
-        nama_perusahaan: p.nama_perusahaan ?? p.nama,
-        kontak: p.kontak ?? p.telepon,
+        nama_perusahaan: p.nama ?? p.nama_perusahaan,
+        kontak: p.telepon ?? p.kontak,
       };
     case 'areas':
     case 'area_kerja':
       return {
         ...p,
-        kode_area: p.kode_area ?? p.kode,
-        nama_wilayah: p.nama_wilayah ?? p.nama,
-        deskripsi_area: p.deskripsi_area ?? p.deskripsi,
-        latitude: p.latitude ?? p.lat,
-        longitude: p.longitude ?? p.lng,
+        kode_area: p.kode ?? p.kode_area,
+        nama_wilayah: p.nama ?? p.nama_wilayah,
+        deskripsi_area: p.deskripsi ?? p.deskripsi_area,
+        latitude: p.lat ?? p.latitude,
+        longitude: p.lng ?? p.longitude,
       };
     case 'supervisors':
-    case 'supervisor':
-      return {
+    case 'supervisor': {
+      const out = {
         ...p,
-        kontak: p.kontak ?? p.telepon,
-        area_kerja_id: p.area_kerja_id ?? (p.area_id || null),
+        kontak: p.telepon ?? p.kontak,
+        penanggung_jawab_area: p.penanggung_jawab_area ?? p.area_label ?? '',
       };
+      delete out.area_id;
+      delete out.area_kerja_id;
+      delete out.area_label;
+      return out;
+    }
     case 'sales':
       return {
         ...p,
-        kontak: p.kontak ?? p.telepon,
-        area_kerja_id: p.area_kerja_id ?? (p.area_id || null),
+        kontak: p.telepon ?? p.kontak,
+        area_kerja_id: (p.area_id !== undefined ? p.area_id : p.area_kerja_id) || null,
         supervisor_id: p.supervisor_id || null,
-        target_sales: p.target_sales ?? p.target_penjualan ?? 0,
+        target_sales: p.target_penjualan ?? p.target_sales ?? 0,
       };
     case 'outlet':
     case 'outlets':
       return {
         ...p,
-        kode_outlet: p.kode_outlet ?? p.kode,
-        nama_outlet: p.nama_outlet ?? p.nama,
-        nama_pemilik: p.nama_pemilik ?? p.pemilik,
-        kontak: p.kontak ?? p.telepon,
-        kategori_outlet: p.kategori_outlet ?? p.kategori,
-        area_kerja_id: p.area_kerja_id ?? (p.area_id || null),
-        latitude: p.latitude ?? p.lat,
-        longitude: p.longitude ?? p.lng,
+        kode_outlet: p.kode ?? p.kode_outlet,
+        nama_outlet: p.nama ?? p.nama_outlet,
+        nama_pemilik: p.pemilik ?? p.nama_pemilik,
+        kontak: p.telepon ?? p.kontak,
+        kategori_outlet: p.kategori ?? p.kategori_outlet,
+        area_kerja_id: (p.area_id !== undefined ? p.area_id : p.area_kerja_id) || null,
+        penanggung_jawab_sales_id: (p.sales_id !== undefined ? p.sales_id : p.penanggung_jawab_sales_id) || null,
+        latitude: p.lat ?? p.latitude,
+        longitude: p.lng ?? p.longitude,
       };
     case 'gudang':
       return {
         ...p,
-        kode_gudang: p.kode_gudang ?? p.kode,
-        nama_gudang: p.nama_gudang ?? p.nama,
+        kode_gudang: p.kode ?? p.kode_gudang,
+        nama_gudang: p.nama ?? p.nama_gudang,
+        is_utama: p.is_utama === true || p.is_utama === 1 || p.is_utama === '1',
       };
     case 'supplier':
       return {
         ...p,
-        kode_supplier: p.kode_supplier ?? p.kode,
-        kontak: p.kontak ?? p.telepon,
-        supervisor_id: p.supervisor_id ?? (p.pic_id || null),
+        kode_supplier: p.kode ?? p.kode_supplier,
+        kontak: p.telepon ?? p.kontak,
+        supervisor_id: (p.pic_id !== undefined ? p.pic_id : p.supervisor_id) || null,
+        bank_id: p.bank_id || null,
       };
     case 'kategori_prospek':
       return {
         ...p,
-        nama_kategori: p.nama_kategori ?? p.nama,
+        nama_kategori: p.nama ?? p.nama_kategori,
+      };
+    case 'prospek':
+      return {
+        ...p,
+        nama_toko: p.nama ?? p.nama_toko,
+        nama_pemilik: p.pemilik ?? p.nama_pemilik,
+        kontak: p.telepon ?? p.kontak,
+        area_kerja_id: (p.area_id !== undefined ? p.area_id : p.area_kerja_id) || null,
+        penanggung_jawab_sales_id: (p.sales_id !== undefined ? p.sales_id : p.penanggung_jawab_sales_id) || null,
+        kategori_prospek_id: (p.kategori_id !== undefined ? p.kategori_id : p.kategori_prospek_id) || null,
+        latitude: p.lat ?? p.latitude,
+        longitude: p.lng ?? p.longitude,
       };
     case 'jenis_tugas':
       return {
         ...p,
-        nama_tugas: p.nama_tugas ?? p.nama,
-        tipe_aktivitas: p.tipe_aktivitas ?? p.tipe,
+        nama_tugas: p.nama ?? p.nama_tugas,
+        tipe_aktivitas: p.tipe ?? p.tipe_aktivitas,
+      };
+    case 'tugas':
+    case 'tugas_sales':
+      return {
+        ...p,
+        tanggal_tugas: p.tanggal ?? p.tanggal_tugas,
+        status_tugas: p.status ?? p.status_tugas,
+      };
+    case 'audit_form_templates':
+    case 'audit_templates':
+      return {
+        ...p,
+        judul_form: p.nama ?? p.judul_form,
       };
     default:
       return p;

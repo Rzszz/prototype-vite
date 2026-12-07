@@ -41,7 +41,7 @@ import StatusChip from '../../components/mobile/StatusChipMobile';
 import { useAuth } from '../../store/AuthContext';
 import { useToast } from '../../components/ui/ToastProvider';
 import { todayISO, formatRupiah, TAX_RATE, QUOTE_DISCOUNT_LIMIT } from '../../utils/helpers';
-import { quoteStatusForDiscount, maxDiscountOf } from '../../utils/quoteUtils';
+import { quoteStatusForDiscount } from '../../utils/quoteUtils';
 import { resolveQuoteTarget } from '../../utils/quotePdf';
 import { apiRequest, getServerErrorMessage } from '../../utils/api';
 import { fetchReferenceList } from '../../hooks/useApiResource';
@@ -85,6 +85,14 @@ const payShort = (q) => {
 
 const QTY_ZERO_ERR = 'Jumlah pesanan tidak valid. Kuantitas minimal adalah 1.';
 const DISC_RANGE_ERR = 'Diskon harus bernilai antara 0% hingga 100%.';
+
+function isRecordActive(status) {
+  if (status === undefined || status === null || status === '') return true;
+  if (typeof status === 'boolean') return status;
+  if (typeof status === 'number') return status === 1;
+  const s = String(status).toLowerCase().trim();
+  return ['active', 'aktif', '1', 'true', 'ya'].includes(s);
+}
 
 function getUomOptions(p) {
   if (!p) return [];
@@ -160,6 +168,21 @@ function resolveItemCalc(item, product) {
     discAmount,
     line,
   };
+}
+
+function extractItemDiscountPct(i) {
+  const direct = i?.diskon_persen ?? i?.persentase_diskon ?? i?.diskon ?? i?.disc;
+  if (direct !== undefined && direct !== null && Number(direct) > 0) {
+    return Number(direct);
+  }
+  const qty = Number(i?.kuantitas ?? i?.qty ?? i?.jumlah ?? 0);
+  const price = Number(i?.harga_satuan ?? i?.harga_unit ?? i?.harga ?? i?.price ?? 0);
+  const gross = qty * price;
+  const sub = Number(i?.subtotal ?? i?.line ?? gross);
+  if (gross > 0 && sub < gross) {
+    return Math.round(((gross - sub) / gross) * 10000) / 100;
+  }
+  return 0;
 }
 
 function StepHeader({ title, onBack, step }) {
@@ -277,14 +300,14 @@ export default function QuoteMobile() {
         bankList,
         salesList,
       ] = await Promise.all([
-        fetchReferenceList('penawaran').catch(() => []),
-        fetchReferenceList('pesanan').catch(() => []),
-        fetchReferenceList('outlets').catch(() => []),
+        fetchReferenceList('quotations').catch(() => []),
+        fetchReferenceList('orders').catch(() => []),
+        fetchReferenceList('outlet').catch(() => []),
         fetchReferenceList('prospek').catch(() => []),
-        fetchReferenceList('kategori_prospek').catch(() => []),
-        fetchReferenceList('rute_kunjungan').catch(() => []),
+        fetchReferenceList('kategori-prospek').catch(() => []),
+        fetchReferenceList('rute-kunjungan').catch(() => []),
         fetchReferenceList('produk').catch(() => []),
-        fetchReferenceList('banks').catch(() => []),
+        fetchReferenceList('bank').catch(() => []),
         fetchReferenceList('sales').catch(() => []),
       ]);
 
@@ -311,14 +334,14 @@ export default function QuoteMobile() {
   }, [loadData]);
 
   const getOrderItems = (o) => {
-    if (Array.isArray(o?.items) && o.items.length) return o.items;
     if (Array.isArray(o?.details) && o.details.length) return o.details;
+    if (Array.isArray(o?.items) && o.items.length) return o.items;
     return [];
   };
 
   const getQuoteItems = (q) => {
-    if (Array.isArray(q?.items) && q.items.length) return q.items;
     if (Array.isArray(q?.details) && q.details.length) return q.details;
+    if (Array.isArray(q?.items) && q.items.length) return q.items;
     return [];
   };
 
@@ -330,21 +353,22 @@ export default function QuoteMobile() {
     let cancelled = false;
     (async () => {
       try {
-        const res = await apiRequest(`/v1/pesanan/${srcOrderId}`);
+        const res = await apiRequest(`/v1/orders/${srcOrderId}`);
         const fromOrd = res?.data ?? res;
         if (cancelled || !fromOrd) return;
 
         const ordItems = getOrderItems(fromOrd);
+        const orderNo = fromOrd.nomor_order || fromOrd.nomor_pesanan || fromOrd.no_order || `#${fromOrd.id}`;
         setDraft({
           step: 'items',
           targetType: 'outlet',
           outletId: fromOrd.outlet_id,
           prospectId: null,
-          fromOrderNo: fromOrd.nomor_pesanan,
+          fromOrderNo: orderNo,
           items: ordItems.map((it) => {
-            const unit = (it.satuan || 'pcs').toLowerCase();
-            const qty = Number(it.qty) || 1;
-            const disc = Number(it.diskon_persen) || 0;
+            const unit = (it.satuan?.kode_satuan || (typeof it.satuan === 'string' ? it.satuan : 'pcs')).toLowerCase();
+            const qty = Number(it.kuantitas ?? it.qty ?? it.jumlah) || 1;
+            const disc = extractItemDiscountPct(it);
             return {
               productId: it.produk_id,
               unit,
@@ -377,7 +401,9 @@ export default function QuoteMobile() {
   const selectedProspect = isProspectDraft
     ? (serverData.prospek || []).find((p) => String(p.id) === String(draft?.prospectId))
     : null;
-  const selectedTarget = isProspectDraft ? selectedProspect : selectedOutlet;
+  const selectedTarget = isProspectDraft
+    ? (selectedProspect ? { ...selectedProspect, nama: selectedProspect.nama_prospek || selectedProspect.nama || '-' } : null)
+    : (selectedOutlet ? { ...selectedOutlet, nama: selectedOutlet.nama_outlet || selectedOutlet.nama || '-' } : null);
 
   const step = draft
     ? (draft.step === 'items' || draft.step === 'review') && !selectedTarget && !loading
@@ -387,69 +413,86 @@ export default function QuoteMobile() {
 
   const mySalesProfile = (serverData.sales || []).find((s) => String(s.id) === String(user.sales_id));
 
-  const outlets = (serverData.outlets || []).filter((o) => {
-    const q = outletSearch.trim().toLowerCase();
-    return (
-      (o.status || 'active') === 'active' &&
-      (!q ||
-        (o.nama || '').toLowerCase().includes(q) ||
-        (o.alamat || '').toLowerCase().includes(q) ||
-        (o.pemilik || '').toLowerCase().includes(q))
-    );
-  });
+  const outlets = (serverData.outlets || [])
+    .map((o) => ({ ...o, nama: o.nama_outlet || o.nama || '-' }))
+    .filter((o) => {
+      const q = outletSearch.trim().toLowerCase();
+      return (
+        isRecordActive(o.status) &&
+        (!q ||
+          (o.nama || '').toLowerCase().includes(q) ||
+          (o.alamat || '').toLowerCase().includes(q) ||
+          (o.pemilik || '').toLowerCase().includes(q))
+      );
+    });
 
-  const prospects = (serverData.prospek || []).filter((p) => {
-    if (p.status === 'Ditolak') return false;
-    const allowedForSales =
-      !p.sales_id ||
-      String(p.sales_id) === String(user.sales_id) ||
-      (mySalesProfile?.area_id && String(p.area_id) === String(mySalesProfile.area_id));
-    if (!allowedForSales) return false;
-    const q = outletSearch.trim().toLowerCase();
-    return (
-      !q ||
-      (p.nama || '').toLowerCase().includes(q) ||
-      (p.alamat || '').toLowerCase().includes(q) ||
-      (p.pemilik || '').toLowerCase().includes(q)
-    );
-  });
+  const prospects = (serverData.prospek || [])
+    .map((p) => ({ ...p, nama: p.nama_prospek || p.nama || '-' }))
+    .filter((p) => {
+      if (p.status === 'Ditolak') return false;
+      const allowedForSales =
+        !p.sales_id ||
+        String(p.sales_id) === String(user.sales_id) ||
+        (mySalesProfile?.area_id && String(p.area_id) === String(mySalesProfile.area_id));
+      if (!allowedForSales) return false;
+      const q = outletSearch.trim().toLowerCase();
+      return (
+        !q ||
+        (p.nama || '').toLowerCase().includes(q) ||
+        (p.alamat || '').toLowerCase().includes(q) ||
+        (p.pemilik || '').toLowerCase().includes(q)
+      );
+    });
 
-  const prospectCategoryName = (cid) =>
-    (serverData.kategori_prospek || []).find((c) => String(c.id) === String(cid))?.nama || 'Prospek';
+  const prospectCategoryName = (cid) => {
+    const found = (serverData.kategori_prospek || []).find((c) => String(c.id) === String(cid));
+    return found?.nama_kategori || found?.nama || 'Prospek';
+  };
 
   const ckOutlets = new Set(
     (serverData.rute_kunjungan || [])
-      .filter((c) => String(c.sales_id) === String(user.sales_id) && c.tanggal === todayISO())
+      .filter((c) => {
+        const cDate = (c.tanggal_rute || c.tanggal || '').slice(0, 10);
+        return String(c.sales_id) === String(user.sales_id) && cDate === todayISO();
+      })
       .map((c) => String(c.outlet_id))
   );
 
   const products = (serverData.produk || [])
     .map((p) => ({
       ...p,
+      nama: p.nama_produk || p.nama || '-',
       stok: Array.isArray(p.stok_gudang) && p.stok_gudang.length > 0
         ? p.stok_gudang.reduce((sum, sg) => sum + (Number(sg.stok ?? sg.stok_tercatat) || 0), 0)
         : Number(p.stok ?? 0),
       kategori: p.kategori?.nama_kategori || (typeof p.kategori === 'string' ? p.kategori : '-'),
       satuan: p.satuan_dasar?.kode_satuan || p.satuan || 'pcs',
+      satuan_id: p.satuan_dasar_id || p.satuan_dasar?.id || p.satuan_id || 1,
     }))
     .filter((p) => {
       const q = productSearch.trim().toLowerCase();
       return (
-        (p.status || 'active') === 'active' &&
+        isRecordActive(p.status) &&
         (!q || (p.nama || '').toLowerCase().includes(q) || (p.sku || '').toLowerCase().includes(q))
       );
     });
 
-  const banks = (serverData.banks || []).filter(
-    (b) =>
-      (b.status || 'active') === 'active' &&
-      (!b.kategori || b.kategori === 'perusahaan' || b.kategori === 'Rekening Perusahaan')
-  );
+  const banks = (serverData.banks || [])
+    .map((b) => ({
+      ...b,
+      nama: b.nama_bank || b.nama || '-',
+      noRekening: b.nomor_rekening || b.no_rekening || b.noRekening || '-',
+      atasNama: b.atas_nama || b.atasNama || '',
+    }))
+    .filter((b) => isRecordActive(b.status));
 
-  const effectiveQuoteStatus = (q) =>
-    ['sent', 'approved'].includes(q.status) && q.berlaku_sampai && q.berlaku_sampai < today
+  const effectiveQuoteStatus = (q) => {
+    const st = q.status_quotation || q.status;
+    const expDate = q.masa_berlaku || q.berlaku_sampai;
+    return ['sent', 'approved'].includes(st) && expDate && expDate < today
       ? 'expired'
-      : q.status;
+      : st;
+  };
 
   const myQuotes = (serverData.penawaran || [])
     .filter((q) => String(q.sales_id) === String(user.sales_id))
@@ -591,7 +634,7 @@ export default function QuoteMobile() {
     let orderObj = o;
     if (!getOrderItems(o).length && o.id) {
       try {
-        const res = await apiRequest(`/v1/pesanan/${o.id}`);
+        const res = await apiRequest(`/v1/orders/${o.id}`);
         orderObj = res?.data ?? res ?? o;
       } catch {
         /* Gunakan object list yang tersedia */
@@ -599,39 +642,79 @@ export default function QuoteMobile() {
     }
 
     const oItems = getOrderItems(orderObj);
+    const orderNo = orderObj.nomor_order || orderObj.nomor_pesanan || orderObj.no_order || `#${orderObj.id}`;
     setDraft({
       step: 'items',
       targetType: 'outlet',
       outletId: orderObj.outlet_id,
       prospectId: null,
-      fromOrderNo: orderObj.nomor_pesanan,
+      fromOrderNo: orderNo,
       items: oItems.map((it) => {
         const p = products.find((x) => String(x.id) === String(it.produk_id));
-        const unit = (it.satuan || (p?.satuan || 'pcs')).toLowerCase();
+        const unit = (it.satuan?.kode_satuan || (typeof it.satuan === 'string' ? it.satuan : (p?.satuan || 'pcs'))).toLowerCase();
+        const qty = Number(it.kuantitas ?? it.qty ?? it.jumlah) || 1;
+        const disc = extractItemDiscountPct(it);
         return {
           productId: it.produk_id,
           unit,
-          qty: it.qty,
-          rawQty: String(it.qty),
-          disc: it.diskon_persen || 0,
-          rawDisc: String(it.diskon_persen || 0),
+          qty,
+          rawQty: String(qty),
+          disc,
+          rawDisc: String(disc),
         };
       }),
     });
     setMetode(orderObj.metode_pembayaran || 'tunai');
     setBankId(orderObj.metode_pembayaran === 'transfer' && orderObj.bank_id != null ? String(orderObj.bank_id) : '');
     setTerminHari(orderObj.termin_hari != null ? String(orderObj.termin_hari) : '14');
-    toast(`Template dimuat dari order ${orderObj.nomor_pesanan} — periksa kembali item, satuan & diskon sebelum menyimpan.`, 'info');
+    toast(`Template dimuat dari order ${orderNo} — periksa kembali item, satuan & diskon sebelum menyimpan.`, 'info');
   };
 
-  const genQuoteNo = () => {
+  const buildUniqueQuoteNumber = (extraOffset = 0) => {
     const t = todayISO();
-    const count = (serverData.penawaran || []).filter(
-      (q) => q.tanggal === t && String(q.sales_id) === String(user.sales_id)
-    ).length;
-    const kodeSales = user.sales_id ? `SAL-${String(user.sales_id).padStart(3, '0')}` : 'SFA';
-    return `QUO-${t.replace(/-/g, '')}-${kodeSales}-${String(count + 1).padStart(3, '0')}`;
+    const ymd = t.replace(/-/g, '');
+    const kodeSales = user?.sales_id ? `SAL-${String(user.sales_id).padStart(3, '0')}` : 'SFA';
+    const prefix = `QUO-${ymd}-${kodeSales}-`;
+
+    const existingNums = new Set(
+      (serverData.penawaran || [])
+        .map((q) => String(q.nomor_quotation || q.nomor_penawaran || '').trim())
+        .filter(Boolean)
+    );
+
+    let maxSeq = 0;
+    existingNums.forEach((no) => {
+      if (no.startsWith(prefix)) {
+        const tail = no.slice(prefix.length).split('-')[0];
+        const n = parseInt(tail, 10);
+        if (!Number.isNaN(n) && n > maxSeq) maxSeq = n;
+      }
+    });
+
+    const maxId = (serverData.penawaran || []).reduce((m, q) => Math.max(m, Number(q.id) || 0), 0);
+    let candidateSeq = Math.max(maxSeq, maxId) + 1 + extraOffset;
+    let candidate = `${prefix}${String(candidateSeq).padStart(3, '0')}`;
+
+    while (existingNums.has(candidate)) {
+      candidateSeq += 1;
+      candidate = `${prefix}${String(candidateSeq).padStart(3, '0')}`;
+    }
+
+    if (extraOffset > 0) {
+      const suffix = Date.now().toString(36).slice(-3).toUpperCase();
+      candidate = `${candidate}-${suffix}`;
+    }
+
+    return candidate;
   };
+
+  const isDuplicateQuoteNoError = (err) => {
+    const msg = String(err?.message || '').toLowerCase();
+    const errs = err?.errors || err?.data?.errors || {};
+    if (Array.isArray(errs?.nomor_quotation) && errs.nomor_quotation.length > 0) return true;
+    return msg.includes('nomor quotation') && (msg.includes('taken') || msg.includes('sudah'));
+  };
+
   const genVerCode = () => Math.random().toString(36).slice(2, 8).toUpperCase();
 
   const submitQuote = async () => {
@@ -641,7 +724,7 @@ export default function QuoteMobile() {
       return;
     }
 
-    const items = draft.items
+    const details = draft.items
       .filter((i) => products.some((x) => String(x.id) === String(i.productId)))
       .map((i) => {
         const p = products.find((x) => String(x.id) === String(i.productId));
@@ -650,35 +733,49 @@ export default function QuoteMobile() {
         if (calc.qtyError || calc.discError || calc.validQty < 1) return null;
         return {
           produk_id: Number(p.id),
+          satuan_id: Number(p.satuan_id || 1),
           sku: p.sku,
           nama_produk: p.nama,
           satuan: calc.uom.value,
+          kuantitas: calc.validQty,
           qty: calc.validQty,
+          jumlah: calc.validQty,
           pcs_per_unit: calc.uom.pcsPerUnit,
           base_qty: calc.baseQty,
           harga_satuan: calc.uom.price,
+          harga_unit: calc.uom.price,
+          harga: calc.uom.price,
           diskon_persen: calc.validDisc,
+          persentase_diskon: calc.validDisc,
+          diskon: calc.validDisc,
+          disc: calc.validDisc,
           diskon_nominal: calc.discAmount,
+          nilai_diskon: calc.discAmount,
+          subtotal_kotor: calc.gross,
           subtotal: calc.line,
         };
       })
       .filter(Boolean);
 
-    if (items.length === 0) {
+    if (details.length === 0) {
       toast('Produk penawaran sudah tidak tersedia di Master Data — buat ulang quotation.', 'warning');
       return;
     }
 
     setSubmitting(true);
 
-    const subtotal = items.reduce((s, i) => s + i.harga_satuan * i.qty, 0);
-    const after = items.reduce((s, i) => s + i.subtotal, 0);
-    const discTotal = subtotal - after;
-    const tax = Math.round(after * TAX_RATE);
-    const status = quoteStatusForDiscount(items);
+    const grossSubtotal = details.reduce((s, i) => s + i.harga_satuan * i.kuantitas, 0);
+    const afterSubtotal = details.reduce((s, i) => s + i.subtotal, 0);
+    const discTotal = grossSubtotal - afterSubtotal;
+    const tax = Math.round(afterSubtotal * TAX_RATE);
+    const grandTotal = afterSubtotal + tax;
+    const status = quoteStatusForDiscount(details);
+    const verCode = genVerCode();
 
-    const payload = {
-      nomor_penawaran: genQuoteNo(),
+    const makePayload = (quoteNo) => ({
+      nomor_quotation: quoteNo,
+      nomor_penawaran: quoteNo,
+      tanggal_quotation: todayISO(),
       tanggal: todayISO(),
       sales_id: Number(user.sales_id),
       target_type: isProspectDraft ? 'prospect' : 'outlet',
@@ -689,29 +786,53 @@ export default function QuoteMobile() {
       customer_phone: selectedTarget?.telepon || '',
       customer_address: selectedTarget?.alamat || '',
       customer_email: selectedTarget?.email || '',
-      items,
-      subtotal,
+      details,
+      items: details,
+      subtotal: grossSubtotal,
+      total_dpp: afterSubtotal,
       diskon_total: discTotal,
-      total_setelah_diskon: after,
+      total_diskon: discTotal,
+      total_setelah_diskon: afterSubtotal,
       tax_rate: TAX_RATE,
       pajak: tax,
-      total: after + tax,
+      nominal_ppn: tax,
+      grand_total: grandTotal,
+      total: grandTotal,
+      status_quotation: status,
       status,
+      masa_berlaku: validUntil,
       berlaku_sampai: validUntil,
-      kode_verifikasi: genVerCode(),
-      catatan: note.trim(),
-      syarat_ketentuan: syarat.trim(),
+      kode_verifikasi: verCode,
+      catatan: note.trim() || null,
+      syarat_ketentuan: syarat.trim() || null,
       metode_pembayaran: metode,
       bank_id: metode === 'transfer' ? Number(bankId) : null,
       termin_hari: metode === 'termin' ? Number(terminHari) : null,
-    };
+    });
 
     try {
-      const res = await apiRequest('/v1/penawaran', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      });
-      const rec = res?.data ?? res;
+      let rec = null;
+      let lastErr = null;
+
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const payload = makePayload(buildUniqueQuoteNumber(attempt));
+        try {
+          const res = await apiRequest('/v1/quotations', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+          rec = res?.data ?? res;
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (!isDuplicateQuoteNoError(err) || attempt === 3) {
+            throw err;
+          }
+        }
+      }
+
+      if (lastErr) throw lastErr;
 
       if (isProspectDraft && selectedProspect && selectedProspect.status === 'Prospek') {
         await apiRequest(`/v1/prospek/${selectedProspect.id}`, {
@@ -781,9 +902,10 @@ export default function QuoteMobile() {
         ) : quoteList.length ? (
           quoteList.map((q) => {
             const qItems = getQuoteItems(q);
-            const md = qItems.length ? Math.max(...qItems.map((i) => Number(i.diskon_persen ?? i.disc) || 0)) : 0;
+            const md = qItems.length ? Math.max(...qItems.map((i) => extractItemDiscountPct(i))) : 0;
             const target = resolveQuoteTarget(q, serverData);
             const effSt = effectiveQuoteStatus(q);
+            const expDate = q.masa_berlaku || q.berlaku_sampai;
             return (
               <Card
                 key={q.id}
@@ -794,13 +916,13 @@ export default function QuoteMobile() {
                 <CardContent sx={{ p: 1.25, '&:last-child': { pb: 1.25 } }}>
                   <Stack direction="row" justifyContent="space-between" alignItems="center">
                     <Typography fontFamily="monospace" fontWeight={700} fontSize={10.5} noWrap>
-                      {q.nomor_penawaran}
+                      {q.nomor_quotation || q.nomor_penawaran}
                     </Typography>
                     <StatusChip kind="quote" status={effSt} />
                   </Stack>
                   <Stack direction="row" spacing={0.5} alignItems="center" sx={{ mt: 0.2 }}>
                     <Typography variant="caption" color="text.secondary" noWrap sx={{ fontSize: 9.5 }}>
-                      {target.name} • {payShort(q)} • berlaku s.d {q.berlaku_sampai}
+                      {target.name} • {payShort(q)} • berlaku s.d {expDate}
                       {md > 0 ? ` • disc maks ${md}%` : ''}
                     </Typography>
                     {target.isProspect && (
@@ -818,7 +940,7 @@ export default function QuoteMobile() {
                       Total
                     </Typography>
                     <Typography variant="body2" fontWeight={700} sx={{ whiteSpace: 'nowrap', fontSize: 11 }}>
-                      {formatRupiah(q.total)}
+                      {formatRupiah(q.grand_total ?? q.total ?? 0)}
                     </Typography>
                   </Stack>
                 </CardContent>
@@ -851,21 +973,21 @@ export default function QuoteMobile() {
                 <CheckCircleRoundedIcon sx={{ fontSize: 24, color: 'common.white' }} />
               </Avatar>
               <Typography fontFamily="monospace" fontWeight={800} fontSize={16}>
-                {successQuote?.nomor_penawaran}
+                {successQuote?.nomor_quotation || successQuote?.nomor_penawaran}
               </Typography>
-              <StatusChip kind="quote" status={successQuote?.status} />
+              <StatusChip kind="quote" status={successQuote?.status_quotation || successQuote?.status} />
               <Typography variant="body2" sx={{ fontSize: 11 }}>
-                Total: <b>{formatRupiah(successQuote?.total || 0)}</b>
+                Total: <b>{formatRupiah(successQuote?.grand_total ?? successQuote?.total ?? 0)}</b>
               </Typography>
               <Typography variant="caption" color="text.secondary" align="center" sx={{ fontSize: 10 }}>
-                {successQuote?.status === 'pending_approval' ? (
+                {(successQuote?.status_quotation || successQuote?.status) === 'pending_approval' ? (
                   <>
                     Diskon melebihi wewenang — menunggu <b>persetujuan Supervisor</b> sebelum dapat
                     dikirim/diunduh.
                   </>
                 ) : (
                   <>
-                    Berlaku s.d {successQuote?.berlaku_sampai}. Buka detail untuk mengajukan, mencetak
+                    Berlaku s.d {successQuote?.masa_berlaku || successQuote?.berlaku_sampai}. Buka detail untuk mengajukan, mencetak
                     PDF, berbagi Web Share/WhatsApp, atau mengirim Email.
                   </>
                 )}
@@ -1102,10 +1224,13 @@ export default function QuoteMobile() {
 
   if (step === 'order') {
     const tplOrders = (serverData.pesanan || [])
-      .filter((o) => String(o.sales_id) === String(user.sales_id) && !['rejected', 'cancelled'].includes(o.status))
+      .filter((o) => String(o.sales_id) === String(user.sales_id) && !['rejected', 'cancelled'].includes(o.status_order || o.status))
       .slice()
       .reverse();
-    const outletNameOf = (id) => (serverData.outlets || []).find((o) => String(o.id) === String(id))?.nama || '-';
+    const outletNameOf = (id) => {
+      const found = (serverData.outlets || []).find((o) => String(o.id) === String(id));
+      return found?.nama_outlet || found?.nama || '-';
+    };
     return (
       <Stack spacing={1.25}>
         <StepHeader title="Pilih Entry Order" onBack={() => setDraft(null)} step={0} />
@@ -1128,16 +1253,16 @@ export default function QuoteMobile() {
                 <CardContent sx={{ p: 1.25, '&:last-child': { pb: 1.25 } }}>
                   <Stack direction="row" justifyContent="space-between" alignItems="center">
                     <Typography fontFamily="monospace" fontWeight={700} fontSize={10.5} noWrap>
-                      {o.nomor_pesanan}
+                      {o.nomor_order || o.nomor_pesanan || o.no_order}
                     </Typography>
-                    <StatusChip kind="order" status={o.status} />
+                    <StatusChip kind="order" status={o.status_order || o.status} />
                   </Stack>
                   <Typography variant="caption" color="text.secondary" display="block" noWrap sx={{ fontSize: 9.5 }}>
-                    {o.outlet?.nama || outletNameOf(o.outlet_id)} • {oItems.length || o.items_count || 0} produk • {payShort(o)} • {o.tanggal}
+                    {o.outlet?.nama_outlet || o.outlet?.nama || outletNameOf(o.outlet_id)} • {oItems.length || o.items_count || 0} produk • {payShort(o)} • {o.tanggal_order || o.tanggal}
                   </Typography>
                   <Stack direction="row" justifyContent="flex-end" sx={{ mt: 0.5 }}>
                     <Typography variant="body2" fontWeight={700} sx={{ whiteSpace: 'nowrap', fontSize: 11 }}>
-                      {formatRupiah(o.total)}
+                      {formatRupiah(o.grand_total ?? o.total ?? 0)}
                     </Typography>
                   </Stack>
                 </CardContent>
@@ -1462,9 +1587,16 @@ export default function QuoteMobile() {
                     <Typography variant="caption" color="text.secondary" sx={{ fontSize: 10 }}>
                       {calc.validQty} {calc.uom.value} × {formatRupiah(calc.uom.price)} ({calc.baseQty} pcs)
                     </Typography>
-                    <Typography variant="body2" fontWeight={700} sx={{ fontSize: 11 }}>
-                      {formatRupiah(calc.line)}
-                    </Typography>
+                    <Box sx={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                      {calc.validDisc > 0 && (
+                        <Typography variant="caption" color="text.secondary" sx={{ textDecoration: 'line-through', mr: 0.5, fontSize: 9.5 }}>
+                          {formatRupiah(calc.gross)}
+                        </Typography>
+                      )}
+                      <Typography component="span" variant="body2" fontWeight={700} sx={{ fontSize: 11 }}>
+                        {formatRupiah(calc.line)}
+                      </Typography>
+                    </Box>
                   </Stack>
                 </Box>
               );
@@ -1529,21 +1661,26 @@ export default function QuoteMobile() {
                 <MenuItem key={m.v} value={m.v}>{m.l}</MenuItem>
               ))}
             </TextField>
-            {metode === 'transfer' && (
-              <TextField
-                select
-                label="Rekening Bank Tujuan *"
-                value={bankId}
-                onChange={(e) => setBankId(e.target.value)}
-                size="small"
-              >
-                {banks.map((b) => (
-                  <MenuItem key={b.id} value={String(b.id)}>
-                    {b.nama} — {b.no_rekening}
-                  </MenuItem>
-                ))}
-              </TextField>
-            )}
+            {metode === 'transfer' &&
+              (banks.length ? (
+                <TextField
+                  select
+                  label="Rekening Bank Tujuan *"
+                  value={bankId}
+                  onChange={(e) => setBankId(e.target.value)}
+                  size="small"
+                >
+                  {banks.map((b) => (
+                    <MenuItem key={b.id} value={String(b.id)}>
+                      {b.nama} — {b.noRekening}
+                    </MenuItem>
+                  ))}
+                </TextField>
+              ) : (
+                <Alert severity="warning" sx={{ fontSize: 11 }}>
+                  Belum ada rekening bank perusahaan aktif di Master Data Bank.
+                </Alert>
+              ))}
             {metode === 'termin' && (
               <TextField
                 select
