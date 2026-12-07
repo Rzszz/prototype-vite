@@ -51,7 +51,7 @@ import { useToast } from '../../components/ui/ToastProvider';
 import { TASK_TYPE_LABEL, todayISO } from '../../utils/helpers';
 import { apiRequest, unwrapPaginated } from '../../utils/api';
 
-function normalizeTask(t) {
+function normalizeTask(t, areasList = [], outletsList = []) {
   const rawStatus = String(t.status_tugas || t.status || 'pending').toLowerCase();
   const statusMap = {
     pending: 'pending',
@@ -65,6 +65,31 @@ function normalizeTask(t) {
     cancelled: 'cancelled',
     dibatalkan: 'cancelled',
   };
+
+  const outletObj =
+    t.outlet ||
+    outletsList.find((o) => String(o.id) === String(t.outlet_id)) ||
+    null;
+
+  const areaId =
+    outletObj?.area_kerja_id ??
+    outletObj?.area_id ??
+    t.prospek?.area_kerja_id ??
+    t.sales?.area_kerja_id ??
+    null;
+
+  const areaFromList = areasList.find((a) => String(a.id) === String(areaId));
+  const areaNama =
+    outletObj?.area_kerja?.nama_wilayah ||
+    outletObj?.area_kerja?.nama ||
+    t.prospek?.area_kerja?.nama_wilayah ||
+    t.prospek?.area_kerja?.nama ||
+    t.sales?.area_kerja?.nama_wilayah ||
+    t.sales?.area_kerja?.nama ||
+    areaFromList?.nama_wilayah ||
+    areaFromList?.nama ||
+    '-';
+
   return {
     ...t,
     tanggal: String(t.tanggal_tugas || t.tanggal || '').slice(0, 10),
@@ -74,10 +99,10 @@ function normalizeTask(t) {
     status: statusMap[rawStatus] || rawStatus,
     catatan: t.catatan_tugas || t.catatan || '',
     sales_nama: t.sales?.nama || '-',
-    outlet_nama: t.outlet?.nama_outlet || t.outlet?.nama || '-',
-    outlet_alamat: t.outlet?.alamat || '-',
-    area_id: t.outlet?.area_kerja_id ?? t.outlet?.area_id ?? null,
-    area_nama: t.outlet?.area_kerja?.nama_wilayah || t.outlet?.area_kerja?.nama || '-',
+    outlet_nama: outletObj?.nama_outlet || outletObj?.nama || t.prospek?.nama_toko || '-',
+    outlet_alamat: outletObj?.alamat || t.prospek?.alamat || '-',
+    area_id: areaId,
+    area_nama: areaNama,
   };
 }
 
@@ -481,11 +506,18 @@ export default function TaskDesktop() {
         apiRequest('/v1/jenis-tugas').catch(() => []),
       ]);
 
-      setTasks(unwrapPaginated(tRes).items.map(normalizeTask));
-      setSalesList(unwrapPaginated(sRes).items);
-      setOutletsList(unwrapPaginated(oRes).items);
-      setAreasList(unwrapPaginated(aRes).items);
-      setJenisTugasList(unwrapPaginated(jRes).items);
+      const salesItems = unwrapPaginated(sRes).items;
+      const outletItems = unwrapPaginated(oRes).items;
+      const areaItems = unwrapPaginated(aRes).items;
+      const jenisItems = unwrapPaginated(jRes).items;
+
+      setSalesList(salesItems);
+      setOutletsList(outletItems);
+      setAreasList(areaItems);
+      setJenisTugasList(jenisItems);
+      setTasks(
+        unwrapPaginated(tRes).items.map((t) => normalizeTask(t, areaItems, outletItems))
+      );
     } catch (err) {
       toast(err?.message || 'Gagal memuat jadwal tugas.', 'error');
     } finally {
@@ -508,6 +540,7 @@ export default function TaskDesktop() {
         t.sales_nama.toLowerCase().includes(searchLower) ||
         t.outlet_nama.toLowerCase().includes(searchLower) ||
         t.outlet_alamat.toLowerCase().includes(searchLower) ||
+        t.area_nama.toLowerCase().includes(searchLower) ||
         t.jenis_tugas_nama.toLowerCase().includes(searchLower) ||
         tId.includes(searchLower)
       );
@@ -552,7 +585,7 @@ export default function TaskDesktop() {
       </Box>
 
       <FilterToolbar
-        searchPlaceholder="Cari no. tugas, outlet, atau sales…"
+        searchPlaceholder="Cari no. tugas, outlet, area, atau sales…"
         searchValue={search}
         onSearchChange={(v) => setSearch(v)}
         shownCount={filteredTasks.length}

@@ -35,13 +35,18 @@ const bankKategori = (r) =>
     : 'Rekening Perusahaan';
 
 const supProducts = (r, db) => {
-  const rels = (db.supplier_produk || []).filter((sp) => sp.supplier_id === r.id);
+  if (Array.isArray(r.produk_labels) && r.produk_labels.length) {
+    return r.produk_labels.join(', ');
+  }
+  const rels = (db.supplier_produk || []).filter(
+    (sp) => String(sp.supplier_id) === String(r.id)
+  );
   const ids = rels.length ? rels.map((sp) => sp.produk_id) : (r.produk_ids || []);
   if (!ids.length) return '-';
   return ids
     .map((id) => {
       const p = (db.produk || []).find((x) => String(x.id) === String(id));
-      return p ? p.sku || p.kode_produk : `#${id}`;
+      return p ? p.sku || p.kode_produk || p.nama : `#${id}`;
     })
     .join(', ');
 };

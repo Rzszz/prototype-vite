@@ -66,10 +66,10 @@ export default function AuditDetailDialog({
     setLoading(true);
     try {
       const [detailRes, salesList, outletList, catList, prodList] = await Promise.all([
-        apiRequest(`/v1/audit/${targetId}`).catch(() => null),
+        apiRequest(`/v1/audit-surveys/${targetId}`).catch(() => null),
         fetchReferenceList('sales').catch(() => []),
-        fetchReferenceList('outlets').catch(() => []),
-        fetchReferenceList('kategori_prospek').catch(() => []),
+        fetchReferenceList('outlet').catch(() => []),
+        fetchReferenceList('kategori-prospek').catch(() => []),
         fetchReferenceList('produk').catch(() => []),
       ]);
       const detailData = detailRes?.data ?? detailRes;
@@ -112,20 +112,22 @@ export default function AuditDetailDialog({
     (refs.sales || []).find((s) => String(s.id) === String(id))?.nama ||
     '-';
   const outletName = (id) =>
+    audit?.outlet?.nama_outlet ||
     audit?.outlet?.nama ||
-    (refs.outlets || []).find((o) => String(o.id) === String(id))?.nama ||
+    (refs.outlets || []).find((o) => String(o.id) === String(id))?.nama_outlet ||
     '-';
   const catOf = (id) =>
     audit?.kategori ||
     (refs.kategori_prospek || []).find((c) => String(c.id) === String(id));
   const produkName = (id) =>
-    (refs.produk || []).find((p) => String(p.id) === String(id))?.nama || `Produk #${id}`;
+    (refs.produk || []).find((p) => String(p.id) === String(id))?.nama_produk || `Produk #${id}`;
 
   const sales = audit ? salesName(audit.sales_id) : '-';
   const outlet = audit ? outletName(audit.outlet_id) : '-';
   const cat = audit ? catOf(audit.kategori_id) : null;
-  const skor = Number(audit?.skor) || 0;
+  const skor = Math.round(Number(audit?.total_skor ?? audit?.skor) || 0);
 
+  const answerItems = Array.isArray(audit?.answers) ? audit.answers : [];
   const relStocks = Array.isArray(audit?.stock_takes)
     ? audit.stock_takes
     : Array.isArray(audit?.audit_stock_take)
@@ -134,17 +136,25 @@ export default function AuditDetailDialog({
 
   const stockItems = relStocks.length
     ? relStocks.map((st) => ({
-        nama: st.nama_produk || st.produk?.nama || produkName(st.produk_id),
+        nama: st.nama_produk || st.produk?.nama_produk || st.produk?.nama || produkName(st.produk_id),
         qty: st.stok_aktual ?? 0,
         selisih: st.selisih ?? 0,
         status: st.status_stok || 'ok',
       }))
     : (audit?.stocks || audit?.items || []).map((stk, idx) => ({
-        nama: stk.nama_produk || stk.produk?.nama || stk.name || produkName(stk.produk_id) || `Item #${idx + 1}`,
+        nama: stk.nama_produk || stk.produk?.nama_produk || stk.name || produkName(stk.produk_id) || `Item #${idx + 1}`,
         qty: stk.stok_aktual ?? stk.stok_fisik ?? stk.qty ?? 0,
         selisih: stk.selisih ?? stk.diff ?? 0,
         status: stk.status_stok || 'ok',
       }));
+
+  const fotoList = Array.isArray(audit?.foto_bukti)
+    ? audit.foto_bukti
+    : audit?.foto_bukti
+      ? [audit.foto_bukti]
+      : Array.isArray(audit?.foto)
+        ? audit.foto
+        : [];
 
   const handleSave = async () => {
     if (!audit || saving) return;
@@ -153,7 +163,7 @@ export default function AuditDetailDialog({
       if (onSaveClassification) {
         await onSaveClassification(audit.id, statusProspek, catatan.trim());
       } else {
-        await apiRequest(`/v1/audit/${audit.id}`, {
+        await apiRequest(`/v1/audit-surveys/${audit.id}`, {
           method: 'PUT',
           body: JSON.stringify({
             status_prospek: statusProspek,
@@ -180,7 +190,7 @@ export default function AuditDetailDialog({
       PaperProps={{ sx: { borderRadius: 1.5 } }}
     >
       <DialogTitle sx={{ fontWeight: 800, borderBottom: '1px solid', borderColor: 'divider', px: { xs: 2, sm: 3 }, py: 2 }}>
-        Detail Laporan Audit — {audit?.nomor_audit || `#AUD-${targetId}`}
+        Detail Laporan Audit — {audit?.nomor_audit || `AUD-${String(targetId).padStart(4, '0')}`}
       </DialogTitle>
 
       <DialogContent dividers sx={{ p: { xs: 2, sm: 3 } }}>
@@ -193,15 +203,41 @@ export default function AuditDetailDialog({
             </Alert>
 
             <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' }, columnGap: 3, rowGap: 0.5, mb: 3 }}>
-              <KV label="No. Laporan Audit" value={audit.nomor_audit || `#AUD-${audit.id}`} />
+              <KV label="No. Laporan Audit" value={audit.nomor_audit || `AUD-${String(audit.id).padStart(4, '0')}`} />
               <KV label="Status Kualifikasi" value={<StatusChip kind="prospect" status={audit.status_prospek || 'Prospek'} />} />
-              <KV label="Tanggal & Waktu" value={audit.created_at || `${audit.tanggal || '-'} ${audit.waktu || ''}`.trim()} />
-              <KV label="Kategori Toko" value={cat?.nama || 'Reguler'} />
+              <KV label="Tanggal & Waktu" value={audit.waktu_audit || audit.created_at || `${audit.tanggal || '-'} ${audit.waktu || ''}`.trim()} />
+              <KV label="Kategori Toko" value={cat?.nama_kategori || cat?.nama || 'Reguler'} />
               <KV label="Outlet Tujuan" value={outlet} />
               <KV label="Sales Lapangan (Auditor)" value={sales} />
-              <KV label="Verifikasi GPS Geofence" value={audit.gps_verified !== false ? 'Tervalidasi Presisi (< 50m)' : 'Tercatat di Luar Radius'} />
-              <KV label="Template Instrumen" value={audit.template_nama || 'Audit Display & Stock-take'} />
+              <KV label="Koordinat GPS" value={audit.latitude && audit.longitude ? `${audit.latitude}, ${audit.longitude}` : 'Tervalidasi'} />
+              <KV label="Template Instrumen" value={audit.template?.judul_form || audit.template_nama || 'Audit Display & Stock-take'} />
             </Box>
+
+            {answerItems.length > 0 && (
+              <>
+                <Typography variant="subtitle2" sx={{ fontWeight: 800, mb: 1.5 }}>
+                  Hasil Jawaban Kuesioner ({answerItems.length} poin)
+                </Typography>
+                <Table size="small" sx={{ border: '1px solid', borderColor: 'divider', borderRadius: 1, mb: 2.5 }}>
+                  <TableHead>
+                    <TableRow sx={{ bgcolor: 'action.hover' }}>
+                      <TableCell sx={{ fontWeight: 700 }}>Pertanyaan Pemeriksaan</TableCell>
+                      <TableCell align="center" sx={{ fontWeight: 700 }}>Jawaban</TableCell>
+                      <TableCell align="right" sx={{ fontWeight: 700 }}>Poin</TableCell>
+                    </TableRow>
+                  </TableHead>
+                  <TableBody>
+                    {answerItems.map((ans, idx) => (
+                      <TableRow key={ans.id || idx}>
+                        <TableCell>{ans.question?.pertanyaan || `Poin #${idx + 1}`}</TableCell>
+                        <TableCell align="center" sx={{ fontWeight: 600 }}>{ans.jawaban_teks || '-'}</TableCell>
+                        <TableCell align="right">{Number(ans.skor_diperoleh || 0).toFixed(1)}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </>
+            )}
 
             <Typography variant="subtitle2" sx={{ fontWeight: 800, mb: 1.5 }}>
               Rincian Pemeriksaan Fisik &amp; Stock-Take ({stockItems.length} item)
@@ -248,11 +284,11 @@ export default function AuditDetailDialog({
               </Box>
               <Box>
                 <Typography variant="caption" sx={{ color: 'text.secondary', fontWeight: 700, display: 'block' }}>DOKUMENTASI FOTO</Typography>
-                <Typography variant="body1" sx={{ fontWeight: 700 }}>{Array.isArray(audit.foto) ? audit.foto.length : 0} Lampiran</Typography>
+                <Typography variant="body1" sx={{ fontWeight: 700 }}>{fotoList.length} Lampiran</Typography>
               </Box>
               <Box>
                 <Typography variant="caption" sx={{ color: 'primary.main', fontWeight: 800, display: 'block' }}>TOTAL PARAMETER</Typography>
-                <Typography variant="subtitle1" sx={{ fontWeight: 850, color: 'primary.main' }}>{stockItems.length || 1} Terperiksa</Typography>
+                <Typography variant="subtitle1" sx={{ fontWeight: 850, color: 'primary.main' }}>{answerItems.length + stockItems.length || 1} Terperiksa</Typography>
               </Box>
             </Box>
 

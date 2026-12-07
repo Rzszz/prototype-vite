@@ -81,6 +81,85 @@ function isRecordActive(status) {
   return ['active', 'aktif', '1', 'true', 'ya'].includes(String(status).toLowerCase().trim());
 }
 
+/* Kolom tinyint(1) dari MySQL bisa datang sebagai true/false, 1/0, atau '1'/'0' */
+const isTruthyFlag = (v) => v === true || v === 1 || v === '1';
+const isFalsyFlag = (v) => v === false || v === 0 || v === '0';
+
+/**
+ * Samakan nilai audit_questions.tipe_jawaban dari database dengan 4 tipe yang dikenali form
+ * dan auditUtils: scale_3, yes_no, scale_5, text. Tipe yang tidak dikenal jatuh ke scale_3
+ * supaya tombol jawaban tetap tampil, dan nilai aslinya dicatat di console untuk dicek.
+ */
+const KNOWN_TYPES = ['scale_3', 'yes_no', 'scale_5', 'text'];
+const warnedTypes = new Set();
+
+function normalizeQuestionType(rawType) {
+  const t = String(rawType ?? '').toLowerCase().trim().replace(/[\s\-/]+/g, '_');
+  if (KNOWN_TYPES.includes(t)) return t;
+  if (['skala_3', 'skala', 'scale', 'kondisi', 'pilihan_ganda', 'multiple_choice', 'radio', 'pilihan', 'dropdown', 'select'].includes(t)) return 'scale_3';
+  if (['ya_tidak', 'ya_atau_tidak', 'boolean', 'bool', 'yn', 'checkbox', 'checklist'].includes(t)) return 'yes_no';
+  if (['skala_5', 'rating', 'angka', 'number', 'numeric', 'skor'].includes(t)) return 'scale_5';
+  if (['teks', 'isian', 'essay', 'uraian', 'catatan', 'keterangan', 'deskripsi', 'string', 'textarea'].includes(t)) return 'text';
+  if (!warnedTypes.has(t)) {
+    warnedTypes.add(t);
+    // eslint-disable-next-line no-console
+    console.warn(`[Audit] tipe_jawaban "${rawType}" tidak dikenali, dipakai scale_3. Samakan di Form Builder atau tambahkan di normalizeQuestionType.`);
+  }
+  return 'scale_3';
+}
+
+const numOrNull = (v) => (v === null || v === undefined || v === '' || Number.isNaN(Number(v)) ? null : Number(v));
+
+const pickField = (obj, ...keys) => {
+  for (const k of keys) {
+    if (obj?.[k] !== undefined && obj?.[k] !== null) return obj[k];
+  }
+  return undefined;
+};
+
+/**
+ * Susun answers sesuai AuditSurveyRequest: { question_id, jawaban_teks, skor_diperoleh }.
+ * skor_diperoleh (kolom integer) dibagi proporsional ke bobot x nilai tiap jawaban,
+ * sehingga jumlah seluruh poin = skor akhir skala 100 yang tampil di layar.
+ * Membaca nama field lama maupun baru dari buildChecklistSnapshot (item/type/answer/score/weight
+ * atau tipe_pertanyaan/bobot/jawaban_teks/skor_diperoleh).
+ */
+function buildAnswerPayload(checklist, questions, totalScore) {
+  const rows = checklist
+    .map((c, idx) => {
+      const qObj = questions[idx];
+      const qid = Number(qObj?.dbQuestionId ?? c?.question_id);
+      const type = pickField(c, 'tipe_pertanyaan', 'type') || qObj?.type || 'scale_3';
+      const weight = Number(pickField(c, 'bobot', 'weight') ?? qObj?.weight) || 1;
+      const raw = Number(pickField(c, 'skor_diperoleh', 'score')) || 0;
+      return {
+        qid: Number.isFinite(qid) && qid > 0 ? qid : null,
+        text: String(pickField(c, 'jawaban_teks', 'answerLabel', 'answer') ?? '-'),
+        weighted: type === 'text' ? 0 : Math.max(0, raw) * weight,
+      };
+    })
+    .filter((r) => r.qid);
+
+  const sumWeighted = rows.reduce((s, r) => s + r.weighted, 0);
+  const target = Math.round(Number(totalScore) || 0);
+
+  let assigned = 0;
+  const out = rows.map((r) => {
+    const pts = sumWeighted > 0 ? Math.round((r.weighted / sumWeighted) * target) : 0;
+    assigned += pts;
+    return { question_id: r.qid, jawaban_teks: r.text, skor_diperoleh: pts };
+  });
+
+  // Koreksi selisih pembulatan agar jumlah poin tepat sama dengan skor akhir
+  const diff = target - assigned;
+  if (diff !== 0 && sumWeighted > 0 && out.length > 0) {
+    const bestIdx = rows.reduce((best, r, i) => (r.weighted > rows[best].weighted ? i : best), 0);
+    out[bestIdx].skor_diperoleh = Math.max(0, out[bestIdx].skor_diperoleh + diff);
+  }
+
+  return out;
+}
+
 function PageHeaderBack({ title, caption, onBack, right }) {
   return (
     <Stack direction="row" alignItems="center" spacing={1}>
@@ -235,22 +314,39 @@ export default function AuditMobile() {
     [serverData.areas]
   );
 
+  /* Template aktif dari server (audit_form_templates + audit_questions) */
   const activeTemplate = useMemo(() => {
-    const found = serverData.templates.find((t) => isRecordActive(t.status)) || serverData.templates[0];
-    const rawQ = found?.questions || found?.pertanyaan || [];
+    const list = serverData.templates;
+    const hasFlag = list.some((t) => t.is_active !== undefined && t.is_active !== null);
+    const found =
+      (hasFlag
+        ? list.find((t) => isTruthyFlag(t.is_active))
+        : list.find((t) => isRecordActive(t.status))) || list[0];
+
+    const rawQ = (found?.questions || found?.pertanyaan || []).filter(
+      (q) => q.is_active === undefined || q.is_active === null || !isFalsyFlag(q.is_active)
+    );
+
     if (Array.isArray(rawQ) && rawQ.length > 0) {
       return {
         id: found.id,
-        code: found.kode_template || found.code || 'TPL-AUD-001',
-        name: found.nama_template || found.name || 'Audit Display & Stock-Take',
+        code: found.kode_template || found.code || `TPL-AUD-${found.id}`,
+        name: found.judul_form || found.nama_template || found.name || 'Audit Display & Stock-Take',
         description: found.deskripsi || found.description || '',
-        questions: rawQ.map((q, idx) => ({
-          id: q.id || `q_${idx}`,
-          label: q.teks_pertanyaan || q.label || q.pertanyaan || `Pertanyaan ${idx + 1}`,
-          type: q.tipe_jawaban || q.type || 'scale_3',
-          required: q.wajib !== false && q.required !== false,
-          weight: Number(q.bobot ?? q.weight) || 1,
-        })),
+        isFallback: false,
+        questions: rawQ.map((q, idx) => {
+          const mandatoryFlag = q.is_mandatory ?? q.wajib ?? q.required;
+          const numericId = Number(q.id);
+          return {
+            id: q.id || `q_${idx}`,
+            dbQuestionId: Number.isFinite(numericId) && numericId > 0 ? numericId : null,
+            label: q.pertanyaan || q.teks_pertanyaan || q.label || `Pertanyaan ${idx + 1}`,
+            type: normalizeQuestionType(q.tipe_jawaban || q.type),
+            required: mandatoryFlag === undefined || mandatoryFlag === null ? true : !isFalsyFlag(mandatoryFlag),
+            weight: Number(q.bobot_nilai ?? q.bobot ?? q.weight) || 1,
+            bobot: Number(q.bobot_nilai ?? q.bobot ?? q.weight) || 1,
+          };
+        }),
       };
     }
     return {
@@ -258,6 +354,7 @@ export default function AuditMobile() {
       code: 'TPL-AUD-001',
       name: 'Audit Display & Stock-Take',
       description: '',
+      isFallback: true,
       questions: DEFAULT_QUESTIONS,
     };
   }, [serverData.templates]);
@@ -301,6 +398,22 @@ export default function AuditMobile() {
       })
       .map((c) => String(c.outlet_id ?? c.outletId))
   );
+
+  /* Koordinat kunjungan: titik check-in hari ini, cadangan titik outlet */
+  const coordsFor = (outletId) => {
+    const t = todayISO();
+    const ck = [...serverData.checkins].reverse().find(
+      (c) =>
+        String(c.sales_id ?? c.salesId) === String(salesId) &&
+        String(c.outlet_id ?? c.outletId) === String(outletId) &&
+        String(c.tanggal_rute || c.tanggal || c.date || '').slice(0, 10) === t
+    );
+    const o = serverData.outlets.find((x) => String(x.id) === String(outletId));
+    return {
+      lat: numOrNull(ck?.latitude_checkin ?? ck?.lat ?? o?.latitude ?? o?.lat),
+      lng: numOrNull(ck?.longitude_checkin ?? ck?.lng ?? o?.longitude ?? o?.lng),
+    };
+  };
 
   const products = serverData.products
     .map((p) => ({
@@ -354,7 +467,7 @@ export default function AuditMobile() {
   const findSubmittedToday = (outletId) => {
     const today = todayISO();
     return serverData.audits.find((a) => {
-      const aDate = String(a.tanggal_audit || a.tanggal || a.date || '').slice(0, 10);
+      const aDate = String(a.waktu_audit || a.tanggal_audit || a.tanggal || a.date || '').slice(0, 10);
       return String(a.outlet_id ?? a.outletId) === String(outletId) && aDate === today;
     }) || null;
   };
@@ -385,15 +498,8 @@ export default function AuditMobile() {
     readFileAsDataURL(file, async (url, err) => {
       if (err || !url) { setCameraErr(err || 'Gagal membaca berkas.'); return; }
       setCameraErr('');
-      const lastCk = [...serverData.checkins].reverse().find(
-        (c) =>
-          String(c.sales_id ?? c.salesId) === String(salesId) &&
-          String(c.outlet_id ?? c.outletId) === String(draft.outletId) &&
-          String(c.tanggal_rute || c.tanggal || c.date || '').slice(0, 10) === todayISO()
-      );
-      const lat = lastCk?.lat ?? outlet?.lat ?? 0;
-      const lng = lastCk?.lng ?? outlet?.lng ?? 0;
-      const coords = `${Number(lat).toFixed(5)}, ${Number(lng).toFixed(5)}`;
+      const { lat, lng } = coordsFor(draft.outletId);
+      const coords = `${Number(lat ?? 0).toFixed(5)}, ${Number(lng ?? 0).toFixed(5)}`;
       const outLabel = outlet?.nama_outlet || outlet?.nama || outlet?.name || '-';
       const marked = await addWatermark(url, [
         `Sales: ${user.nama || user.name || '-'}`,
@@ -412,10 +518,18 @@ export default function AuditMobile() {
       toast('Audit outlet ini sudah terkirim hari ini — form terkunci.', 'warning');
       return;
     }
-    setSubmitting(true);
 
     const checklist = buildChecklistSnapshot(questions, draft.answers || {});
     const score = auditScore(checklist);
+    const answers = buildAnswerPayload(checklist, questions, score);
+
+    if (activeTemplate.isFallback || answers.length === 0) {
+      toast('Template audit dari server belum tersedia atau tidak punya pertanyaan aktif. Hubungi Admin.', 'error');
+      return;
+    }
+
+    setSubmitting(true);
+
     const stocks = Object.entries(draft.stocks).map(([pid, actual]) => {
       const p = products.find((x) => String(x.id) === String(pid));
       if (!p) return null;
@@ -423,41 +537,30 @@ export default function AuditMobile() {
       const health = getOutletStockHealth(actualNum);
       return {
         produk_id: Number(p.id),
-        nama_produk: p.name,
-        stok_sistem: null,
-        stok_aktual: actualNum,
+        stok_fisik: actualNum,          // kolom audit_stock_take.stok_fisik
+        stok_aktual: actualNum,         // alias untuk request yang memakai nama ini
+        stok_sistem: 0,
         selisih: 0,
-        status_stok: health.key,
+        keterangan: String(health.label || '').slice(0, 100),
       };
     }).filter(Boolean);
 
     const t = todayISO();
     const auditNo = `AUD-${t.replace(/-/g, '')}-${String(serverData.audits.length + 1).padStart(3, '0')}`;
+    const { lat, lng } = coordsFor(draft.outletId);
+
     const payload = {
-      nomor_audit: auditNo,
-      tanggal_audit: t,
-      tanggal: t,
+      template_id: Number(activeTemplate.id),
       sales_id: Number(salesId),
       outlet_id: Number(draft.outletId),
-      template_id: activeTemplate.id,
-      template_nama: activeTemplate.name,
-      skor_kepatuhan: score,
-      skor: score,
-      checklist,
-      answers: checklist.map((c) => ({
-        pertanyaan_teks: c.item,
-        tipe_jawaban: c.type || 'scale_3',
-        jawaban: String(c.answer ?? ''),
-        skor_poin: Number(c.score) || 0,
-        bobot: Number(c.weight) || 1,
-      })),
-      stock_takes: stocks,
-      stocks,
-      foto_bukti: draft.photos,
-      foto: draft.photos,
+      waktu_audit: `${t} ${new Date().toTimeString().slice(0, 8)}`,
+      total_skor: score,
+      foto_bukti: draft.photos[0] || null,
+      latitude: lat,
+      longitude: lng,
       catatan: draft.note.trim() || null,
-      status_audit: 'submitted',
-      status: 'submitted',
+      answers,
+      stock_takes: stocks,
     };
 
     if (!online) {
@@ -475,7 +578,7 @@ export default function AuditMobile() {
       });
       const rec = res?.data ?? res;
       await loadData();
-      toast(`Audit ${rec?.nomor_audit || auditNo} tersimpan — skor ${score}/100.`, 'success');
+      toast(`Audit ${rec?.nomor_audit || auditNo} tersimpan — skor ${Math.round(Number(rec?.total_skor ?? score))}/100.`, 'success');
       setDraft(null);
       if (rec?.id) setDetailId(rec.id);
     } catch (err) {
@@ -902,7 +1005,7 @@ export default function AuditMobile() {
               ))}
             </Stack>
             {myAudits.length ? myAudits.map((a) => {
-              const skor = Number(a.skor_kepatuhan ?? a.skor) || 0;
+              const skor = Math.round(Number(a.total_skor ?? a.skor_kepatuhan ?? a.skor) || 0);
               const rawFoto = a.foto_bukti ?? a.foto;
               const fotoCount = Array.isArray(rawFoto) ? rawFoto.length : rawFoto ? 1 : 0;
               return (
@@ -920,7 +1023,7 @@ export default function AuditMobile() {
                       </Stack>
                     </Stack>
                     <Typography variant="caption" color="text.secondary" display="block" sx={{ fontSize: 9.5 }}>
-                      {a.nomor_audit || `#AUD-${a.id}`} • {String(a.tanggal_audit || a.tanggal || '-').slice(0, 10)} • {fotoCount} foto
+                      {a.nomor_audit || `#AUD-${a.id}`} • {String(a.waktu_audit || a.tanggal_audit || a.tanggal || '-').slice(0, 10)} • {fotoCount} foto
                     </Typography>
                   </CardContent>
                 </Card>
@@ -1073,6 +1176,15 @@ export default function AuditMobile() {
     setDraft((d) => ({ ...d, answers: { ...(d.answers || {}), [key]: val } }));
   };
 
+  if (loading && activeTemplate.isFallback) {
+    return (
+      <Stack spacing={1.25}>
+        <PageHeaderBack title="Audit — Form Kunjungan" caption={outLabel} onBack={() => setDraft(null)} />
+        <Box sx={{ py: 6, textAlign: 'center' }}><CircularProgress size={26} /></Box>
+      </Stack>
+    );
+  }
+
   return (
     <Stack spacing={1.25} sx={{ pb: 6 }}>
       <PageHeaderBack
@@ -1085,6 +1197,12 @@ export default function AuditMobile() {
       {!online && (
         <Alert severity="warning" icon={<WifiOffRoundedIcon fontSize="small" />} sx={{ fontSize: 11 }}>
           Anda sedang <b>offline</b> — data &amp; foto akan disimpan lokal di perangkat dan tersinkron otomatis saat koneksi pulih.
+        </Alert>
+      )}
+
+      {activeTemplate.isFallback && !loading && (
+        <Alert severity="warning" sx={{ fontSize: 11 }}>
+          Template audit dari server belum termuat — pertanyaan bawaan ditampilkan dan <b>belum dapat dikirim</b>. Muat ulang halaman atau hubungi Admin.
         </Alert>
       )}
 

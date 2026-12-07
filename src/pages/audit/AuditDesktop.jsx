@@ -46,6 +46,35 @@ import { QUESTION_TYPES, exportAuditsCsv, exportAuditsExcel } from '../../utils/
 import { useToast } from '../../components/ui/ToastProvider';
 import { apiRequest, unwrapPaginated } from '../../utils/api';
 
+/* Kolom tinyint(1) dari MySQL bisa datang sebagai true/false, 1/0, atau '1'/'0' */
+const isTruthyFlag = (v) => v === true || v === 1 || v === '1';
+const isFalsyFlag = (v) => v === false || v === 0 || v === '0';
+
+/**
+ * Samakan nilai audit_questions.tipe_jawaban dari database (mis. 'Skala 1-3', 'Ya/Tidak')
+ * dengan nilai yang ada di dropdown QUESTION_TYPES, supaya "Pilihan Jawaban" tidak kosong.
+ * Logika yang sama dipakai di AuditMobile.jsx.
+ */
+function normalizeBuilderType(rawType) {
+  const t = String(rawType ?? '').toLowerCase().trim().replace(/[\s\-/]+/g, '_');
+
+  let result = 'scale_3';
+  if (['scale_3', 'skala_3', 'skala_1_3', 'skala', 'scale', 'kondisi', 'pilihan_ganda', 'multiple_choice', 'radio', 'pilihan', 'dropdown', 'select'].includes(t)) {
+    result = 'scale_3';
+  } else if (['yes_no', 'ya_tidak', 'ya_atau_tidak', 'boolean', 'bool', 'yn', 'checkbox', 'checklist'].includes(t)) {
+    result = 'yes_no';
+  } else if (['scale_5', 'skala_5', 'skala_1_5', 'rating', 'angka', 'number', 'numeric', 'skor'].includes(t)) {
+    result = 'scale_5';
+  } else if (['text', 'teks', 'isian', 'essay', 'uraian', 'catatan', 'keterangan', 'deskripsi', 'string', 'textarea'].includes(t)) {
+    result = 'text';
+  }
+
+  // Pastikan nilainya benar-benar ada di opsi dropdown
+  const allowed = QUESTION_TYPES.map((x) => x.value);
+  if (allowed.length > 0 && !allowed.includes(result)) return allowed[0];
+  return result;
+}
+
 function AuditTemplateBuilderDialog({ open, onClose, activeTpl, onSaved }) {
   const { toast } = useToast();
 
@@ -56,27 +85,51 @@ function AuditTemplateBuilderDialog({ open, onClose, activeTpl, onSaved }) {
 
   useEffect(() => {
     if (open) {
-      setFormName(activeTpl?.nama_template || activeTpl?.nama || 'Standar Audit Kondisi & Display Toko');
-      setFormDesc(activeTpl?.deskripsi || 'Kuesioner evaluasi kebersihan, penataan produk, dan materi promosi di outlet.');
-      const rawQ = activeTpl?.pertanyaan || activeTpl?.questions;
-      setQuestions(
-        Array.isArray(rawQ) && rawQ.length > 0
-          ? structuredClone(rawQ)
-          : [
-              { id: 'q_1', label: 'Kebersihan area pajangan produk', type: 'scale_3', weight: 1, required: true },
-              { id: 'q_2', label: 'Kondisi fisik toko (dinding/lantai/atap)', type: 'scale_3', weight: 1, required: true },
-              { id: 'q_3', label: 'Pencahayaan & sirkulasi udara', type: 'scale_3', weight: 1, required: true },
-              { id: 'q_4', label: 'Kerapian penataan produk', type: 'scale_3', weight: 1, required: true },
-              { id: 'q_5', label: 'Ketersediaan materi promosi (POSM)', type: 'scale_3', weight: 1, required: true },
-            ]
+      setFormName(
+        activeTpl?.judul_form ||
+        activeTpl?.nama_template ||
+        activeTpl?.nama ||
+        'Standar Audit Kondisi & Display Toko'
       );
+      setFormDesc(
+        activeTpl?.deskripsi ||
+        'Kuesioner evaluasi kebersihan, penataan produk, dan materi promosi di outlet.'
+      );
+      const rawQ = (activeTpl?.questions || activeTpl?.pertanyaan || []).filter(
+        (q) => q.is_active === undefined || q.is_active === null || !isFalsyFlag(q.is_active)
+      );
+      if (Array.isArray(rawQ) && rawQ.length > 0) {
+        setQuestions(
+          rawQ.map((q, idx) => {
+            const numericId = Number(q.id);
+            const mandatoryFlag = q.is_mandatory ?? q.required;
+            return {
+              id: q.id || `q_${idx + 1}`,
+              // id numerik dari database, dikirim saat simpan agar pertanyaan lama diperbarui, bukan dibuat ulang
+              dbId: Number.isFinite(numericId) && numericId > 0 ? numericId : null,
+              label: q.pertanyaan || q.label || q.teks_pertanyaan || '',
+              type: normalizeBuilderType(q.tipe_jawaban || q.type),
+              weight: Number(q.bobot_nilai ?? q.weight ?? 1) || 1,
+              required: mandatoryFlag === undefined || mandatoryFlag === null ? true : !isFalsyFlag(mandatoryFlag),
+            };
+          })
+        );
+      } else {
+        setQuestions([
+          { id: 'q_1', dbId: null, label: 'Kebersihan area pajangan produk', type: 'scale_3', weight: 1, required: true },
+          { id: 'q_2', dbId: null, label: 'Kondisi fisik toko (dinding/lantai/atap)', type: 'scale_3', weight: 1, required: true },
+          { id: 'q_3', dbId: null, label: 'Pencahayaan & sirkulasi udara', type: 'scale_3', weight: 1, required: true },
+          { id: 'q_4', dbId: null, label: 'Kerapian penataan produk', type: 'scale_3', weight: 1, required: true },
+          { id: 'q_5', dbId: null, label: 'Ketersediaan materi promosi (POSM)', type: 'scale_3', weight: 1, required: true },
+        ]);
+      }
     }
   }, [open, activeTpl]);
 
   const addQuestion = () => {
     setQuestions([
       ...questions,
-      { id: `q_${Date.now()}`, label: `Poin Pemeriksaan ${questions.length + 1}`, type: 'scale_3', weight: 1, required: true },
+      { id: `q_${Date.now()}`, dbId: null, label: `Poin Pemeriksaan ${questions.length + 1}`, type: 'scale_3', weight: 1, required: true },
     ]);
   };
 
@@ -98,12 +151,24 @@ function AuditTemplateBuilderDialog({ open, onClose, activeTpl, onSaved }) {
 
     setSaving(true);
     try {
+      const nextVersion = activeTpl?.versi ? String(Number(activeTpl.versi) + 1 || activeTpl.versi) : '1';
       const payload = {
-        nama_template: formName.trim(),
+        judul_form: formName.trim(),
         deskripsi: formDesc.trim() || null,
-        pertanyaan: questions,
+        versi: nextVersion,
         is_active: true,
+        questions: questions.map((q) => ({
+          id: q.dbId || undefined,
+          pertanyaan: q.label.trim(),
+          tipe_jawaban: q.type || 'scale_3',
+          opsi_jawaban: null,
+          bobot_nilai: Number(q.weight) || 1,
+          is_mandatory: q.required !== false,
+          version_number: Number(nextVersion) || 1,
+          is_active: true,
+        })),
       };
+
       if (activeTpl?.id) {
         await apiRequest(`/v1/audit-templates/${activeTpl.id}`, {
           method: 'PUT',
@@ -124,6 +189,8 @@ function AuditTemplateBuilderDialog({ open, onClose, activeTpl, onSaved }) {
       setSaving(false);
     }
   };
+
+  const typeValues = QUESTION_TYPES.map((t) => t.value);
 
   return (
     <Dialog open={open} onClose={() => !saving && onClose()} maxWidth="md" fullWidth PaperProps={{ sx: { borderRadius: 1.5 } }}>
@@ -159,7 +226,14 @@ function AuditTemplateBuilderDialog({ open, onClose, activeTpl, onSaved }) {
               <Stack spacing={1.5}>
                 <TextField label="Teks Pertanyaan / Aspek yang Diperiksa *" size="small" value={q.label} onChange={(e) => updateQuestion(idx, { label: e.target.value })} fullWidth />
                 <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1.5}>
-                  <TextField select label="Pilihan Jawaban *" size="small" value={q.type || 'scale_3'} onChange={(e) => updateQuestion(idx, { type: e.target.value })} sx={{ flex: 1.5 }}>
+                  <TextField
+                    select
+                    label="Pilihan Jawaban *"
+                    size="small"
+                    value={typeValues.includes(q.type) ? q.type : (typeValues[0] || 'scale_3')}
+                    onChange={(e) => updateQuestion(idx, { type: e.target.value })}
+                    sx={{ flex: 1.5 }}
+                  >
                     {QUESTION_TYPES.map((t) => <MenuItem key={t.value} value={t.value}>{t.label}</MenuItem>)}
                   </TextField>
                   <TextField select label="Tingkat Kepentingan *" size="small" value={q.weight || 1} onChange={(e) => updateQuestion(idx, { weight: Number(e.target.value) })} sx={{ flex: 0.9 }}>
@@ -221,17 +295,21 @@ export default function AuditDesktop() {
         apiRequest('/v1/audit-templates').catch(() => []),
         apiRequest('/v1/kategori-prospek').catch(() => []),
       ]);
-      const normalized = unwrapPaginated(aRes).items.map((a) => ({
-        ...a,
-        nomor_audit: a.nomor_audit || `AUD-${String(a.id).padStart(4, '0')}`,
-        tanggal: String(a.tanggal_audit || a.tanggal || a.created_at || '').slice(0, 10),
-        skor: Number(a.skor_audit ?? a.skor ?? 0),
-        sales_nama: a.sales?.nama || '-',
-        outlet_nama: a.outlet?.nama_outlet || a.outlet?.nama || a.prospek?.nama_prospek || '-',
-        kategori_nama: a.kategori_prospek?.nama_kategori || '-',
-        foto: Array.isArray(a.foto_bukti) ? a.foto_bukti : Array.isArray(a.foto) ? a.foto : [],
-        stocks: Array.isArray(a.stock_takes) ? a.stock_takes : Array.isArray(a.stocks) ? a.stocks : [],
-      }));
+      const normalized = unwrapPaginated(aRes).items.map((a) => {
+        const wa = String(a.waktu_audit || a.tanggal_audit || a.tanggal || a.created_at || '').replace('T', ' ');
+        return {
+          ...a,
+          nomor_audit: a.nomor_audit || `AUD-${String(a.id).padStart(4, '0')}`,
+          tanggal: wa.slice(0, 10),
+          waktu: wa.slice(11, 16),
+          skor: Math.round(Number(a.total_skor ?? a.skor_audit ?? a.skor ?? 0)),
+          sales_nama: a.sales?.nama || '-',
+          outlet_nama: a.outlet?.nama_outlet || a.outlet?.nama || a.prospek?.nama_prospek || '-',
+          kategori_nama: a.kategori_prospek?.nama_kategori || '-',
+          foto: Array.isArray(a.foto_bukti) ? a.foto_bukti : a.foto_bukti ? [a.foto_bukti] : Array.isArray(a.foto) ? a.foto : [],
+          stocks: Array.isArray(a.stock_takes) ? a.stock_takes : Array.isArray(a.stocks) ? a.stocks : [],
+        };
+      });
       setAudits(normalized);
       setTemplates(unwrapPaginated(tRes).items);
       setCategories(unwrapPaginated(cRes).items);
@@ -246,6 +324,27 @@ export default function AuditDesktop() {
     loadAudits();
   }, [loadAudits]);
 
+  const filteredList = useMemo(() => {
+    return audits.filter((a) => {
+      const matchSearch =
+        !search ||
+        a.nomor_audit.toLowerCase().includes(search.toLowerCase()) ||
+        a.outlet_nama.toLowerCase().includes(search.toLowerCase()) ||
+        a.sales_nama.toLowerCase().includes(search.toLowerCase());
+
+      const matchKategori = filterKategori === 'all' || a.kategori_nama === filterKategori;
+      const matchLead = filterLead === 'all' || (a.status_prospek || 'Prospek') === filterLead;
+
+      return matchSearch && matchKategori && matchLead;
+    });
+  }, [audits, search, filterKategori, filterLead]);
+
+  const paginatedList = useMemo(() => {
+    const start = page * rowsPerPage;
+    return filteredList.slice(start, start + rowsPerPage);
+  }, [filteredList, page, rowsPerPage]);
+
+  // Return dini harus setelah semua hook (aturan Hooks React)
   if (!canView) {
     return (
       <Alert severity="error">
@@ -261,26 +360,6 @@ export default function AuditDesktop() {
   const cukupCount = audits.filter((a) => a.skor >= 50 && a.skor < 75).length;
   const kurangCount = audits.filter((a) => a.skor < 50).length;
 
-  const filteredList = useMemo(() => {
-    return audits.filter((a) => {
-      const matchSearch =
-        !search ||
-        a.nomor_audit.toLowerCase().includes(search.toLowerCase()) ||
-        a.outlet_nama.toLowerCase().includes(search.toLowerCase()) ||
-        a.sales_nama.toLowerCase().includes(search.toLowerCase());
-
-      const matchKategori = filterKategori === 'all' || a.kategori_nama === filterKategori;
-      const matchLead = filterLead === 'all' || a.status_prospek === filterLead;
-
-      return matchSearch && matchKategori && matchLead;
-    });
-  }, [audits, search, filterKategori, filterLead]);
-
-  const paginatedList = useMemo(() => {
-    const start = page * rowsPerPage;
-    return filteredList.slice(start, start + rowsPerPage);
-  }, [filteredList, page, rowsPerPage]);
-
   const handleSaveClassification = async (auditId, newStatus, newCatatan) => {
     try {
       await apiRequest(`/v1/audit-surveys/${auditId}`, {
@@ -294,7 +373,7 @@ export default function AuditDesktop() {
   };
 
   const detailAudit = audits.find((a) => a.id === detailId);
-  const activeTpl = templates.find((t) => t.is_active) || templates[0] || null;
+  const activeTpl = templates.find((t) => isTruthyFlag(t.is_active)) || templates[0] || null;
 
   return (
     <Box sx={{ width: '100%' }}>
@@ -410,7 +489,9 @@ export default function AuditDesktop() {
                     return (
                       <TableRow hover key={a.id} sx={{ cursor: 'pointer' }} onClick={() => setDetailId(a.id)}>
                         <TableCell sx={{ fontFamily: 'monospace', fontSize: 13 }}>{a.nomor_audit}</TableCell>
-                        <TableCell sx={{ fontFamily: 'monospace', fontSize: 13 }}>{a.tanggal}</TableCell>
+                        <TableCell sx={{ fontFamily: 'monospace', fontSize: 13, whiteSpace: 'nowrap' }}>
+                          {a.tanggal || '-'}{a.waktu ? ` ${a.waktu}` : ''}
+                        </TableCell>
                         <TableCell>{a.sales_nama}</TableCell>
                         <TableCell>{a.outlet_nama}</TableCell>
                         <TableCell sx={{ textAlign: 'center' }}>{a.skor}/100</TableCell>

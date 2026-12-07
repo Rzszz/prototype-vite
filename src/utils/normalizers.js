@@ -73,17 +73,34 @@ export function normalizeRecord(table, r) {
         target_penjualan: Number(r.target_sales ?? r.target_penjualan ?? 0),
         status,
       };
-    case 'supplier':
+    case 'supplier': {
+      const items = Array.isArray(r.produk_items)
+        ? r.produk_items
+        : Array.isArray(r.produk)
+          ? r.produk
+          : [];
+      const produkIds =
+        Array.isArray(r.produk_ids) && r.produk_ids.length
+          ? r.produk_ids.map((id) => Number(id))
+          : items.map((item) => Number(item.produk_id ?? item.id ?? item));
+      const produkLabels = items
+        .map((item) => {
+          const prod = item?.produk ?? item;
+          if (!prod || typeof prod !== 'object') return null;
+          return prod.kode_produk || prod.sku || prod.nama_produk || prod.nama || null;
+        })
+        .filter(Boolean);
+
       return {
         ...r,
         kode: r.kode_supplier || r.kode || '',
         telepon: r.kontak || r.telepon || '',
         pic_id: r.supervisor_id ?? r.pic_id ?? '',
-        produk_ids:
-          r.produk_ids ??
-          (Array.isArray(r.produk) ? r.produk.map((p) => p.id ?? p.produk_id ?? p) : []),
+        produk_ids: produkIds,
+        produk_labels: produkLabels,
         status,
       };
+    }
     case 'bank':
       return { ...r, nama: r.nama_bank || r.nama || '', atas_nama: r.atas_nama_rekening || r.atas_nama || '', status };
     case 'perusahaan':
@@ -245,14 +262,18 @@ export function toApiPayload(table, payload) {
         nama_gudang: p.nama ?? p.nama_gudang,
         is_utama: p.is_utama === true || p.is_utama === 1 || p.is_utama === '1',
       };
-    case 'supplier':
-      return {
+    case 'supplier': {
+      const out = {
         ...p,
         kode_supplier: p.kode ?? p.kode_supplier,
         kontak: p.telepon ?? p.kontak,
         supervisor_id: (p.pic_id !== undefined ? p.pic_id : p.supervisor_id) || null,
         bank_id: p.bank_id || null,
       };
+      delete out.produk_labels;
+      delete out.produk_items;
+      return out;
+    }
     case 'kategori_prospek':
       return {
         ...p,
