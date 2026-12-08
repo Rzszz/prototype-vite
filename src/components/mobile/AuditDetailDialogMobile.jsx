@@ -33,7 +33,6 @@ import {
   PROSPECT_STATUSES,
   normalizeProspectStatus,
 } from '../../utils/auditUtils';
-import { todayISO } from '../../utils/helpers';
 import StatusChip from './StatusChipMobile';
 
 const KV = ({ label, value }) => (
@@ -110,14 +109,14 @@ export default function AuditDetailDialog({ open, auditId, onClose, canClassify 
       setProspectCategories(catList);
 
       if (aData) {
+        const outObj = aData.outlet || outList.find((o) => String(o.id) === String(aData.outlet_id));
+        const outName = (outObj?.nama_outlet || outObj?.nama || '').toLowerCase();
         const foundProspect = prospList.find(
-          (p) =>
-            (aData.prospek_id != null && String(p.id) === String(aData.prospek_id)) ||
-            (aData.outlet_id != null && String(p.outlet_id) === String(aData.outlet_id))
+          (p) => outName && String(p.nama_toko || p.nama || '').toLowerCase() === outName
         ) || null;
         setLinkedProspect(foundProspect);
 
-        const effectiveCatId = foundProspect?.kategori_id ?? aData.kategori_id;
+        const effectiveCatId = foundProspect?.kategori_prospek_id ?? foundProspect?.kategori_id ?? aData.kategori_id;
         const effectiveStatus = foundProspect?.status || aData.status_prospek || 'Prospek';
         setCatId(effectiveCatId ? String(effectiveCatId) : '');
         setStatus(normalizeProspectStatus(effectiveStatus));
@@ -153,32 +152,39 @@ export default function AuditDetailDialog({ open, auditId, onClose, canClassify 
   const outletName = outlet.nama_outlet || outlet.nama || outlet.name || '-';
   const salesObj = audit.sales || salesList.find((s) => String(s.id) === String(audit.sales_id)) || {};
   const salesName = salesObj.nama_sales || salesObj.nama || salesObj.name || '-';
-  const areaObj = areas.find((a) => String(a.id) === String(outlet.area_id)) || {};
-  const areaName = areaObj.nama_area || areaObj.nama || '-';
+  const areaObj = areas.find((a) => String(a.id) === String(outlet.area_kerja_id ?? outlet.area_id)) || {};
+  const areaName = areaObj.nama_wilayah || areaObj.nama_area || areaObj.nama || '-';
 
   const produkName = (id) => {
     const p = products.find((item) => String(item.id) === String(id));
     return p?.nama_produk || p?.nama || `Produk #${id}`;
   };
 
-  const effectiveCatId = linkedProspect?.kategori_id ?? audit.kategori_id;
+  const effectiveCatId = linkedProspect?.kategori_prospek_id ?? linkedProspect?.kategori_id ?? audit.kategori_id;
   const effCat = prospectCategories.find((c) => String(c.id) === String(effectiveCatId));
 
-  const skor = Number(audit.skor_kepatuhan ?? audit.skor) || 0;
+  const skor = Math.round(Number(audit.total_skor ?? audit.skor_kepatuhan ?? audit.skor) || 0);
   const rawFoto = audit.foto_bukti ?? audit.foto;
   const photos = Array.isArray(rawFoto) ? rawFoto : rawFoto ? [rawFoto] : [];
 
   const relAnswers = Array.isArray(audit.answers) ? audit.answers : [];
   const checklistItems = relAnswers.length
-    ? relAnswers.map((ans) => ({
-        questionId: ans.pertanyaan_id ?? ans.id,
-        item: ans.pertanyaan_teks || ans.pertanyaan?.teks_pertanyaan || '-',
-        type: ans.tipe_jawaban || 'scale_3',
-        answer: ans.jawaban,
-        score: ans.skor_poin,
-        maxScore: 3,
-        weight: ans.bobot ?? 1,
-      }))
+    ? relAnswers.map((ans) => {
+        const q = ans.question || {};
+        const t = q.tipe_jawaban || ans.tipe_jawaban || 'scale_3';
+        const weight = Math.max(1, Number(q.bobot_nilai ?? ans.bobot ?? 1));
+        const maxPerUnit = t === 'scale_5' ? 5 : 3;
+        return {
+          questionId: ans.question_id ?? ans.id,
+          item: q.pertanyaan || ans.pertanyaan_teks || '-',
+          type: t,
+          answer: ans.jawaban_teks ?? ans.jawaban,
+          jawaban_teks: ans.jawaban_teks ?? ans.jawaban,
+          score: Number(ans.skor_diperoleh ?? ans.skor_poin ?? 0),
+          maxScore: maxPerUnit * weight,
+          weight,
+        };
+      })
     : (audit.checklist || []);
 
   const relStocks = Array.isArray(audit.stock_takes) ? audit.stock_takes : [];
@@ -186,51 +192,47 @@ export default function AuditDetailDialog({ open, auditId, onClose, canClassify 
     ? relStocks.map((st) => ({
         productId: st.produk_id,
         name: st.produk?.nama_produk || produkName(st.produk_id),
-        systemStock: st.stok_sistem,
-        actualStock: st.stok_aktual,
-        stockStatus: st.status_stok,
+        systemStock: st.stok_sistem ?? null,
+        actualStock: st.stok_fisik ?? st.stok_aktual ?? 0,
+        stockStatus: st.keterangan || st.status_stok,
       }))
     : (audit.stocks || []).map((x) => ({
         productId: x.produk_id ?? x.productId,
         name: x.nama_produk || x.name || '-',
         systemStock: x.stok_sistem ?? x.systemStock,
-        actualStock: x.stok_aktual ?? x.actualStock ?? 0,
+        actualStock: x.stok_fisik ?? x.stok_aktual ?? x.actualStock ?? 0,
         stockStatus: x.status_stok ?? x.stockStatus,
       }));
 
   const saveClassification = async () => {
     if (saving) return;
+    if (!catId) {
+      toast('Kategori prospek wajib dipilih.', 'warning');
+      return;
+    }
     setSaving(true);
-    const cid = catId ? Number(catId) : null;
+    const cid = Number(catId);
     const normalizedStatus = normalizeProspectStatus(status);
 
     try {
-      await apiRequest(`/v1/audit-surveys/${audit.id}`, {
-        method: 'PUT',
-        body: JSON.stringify({ kategori_id: cid, status_prospek: normalizedStatus }),
-      });
-
       if (linkedProspect) {
         await apiRequest(`/v1/prospek/${linkedProspect.id}`, {
           method: 'PUT',
-          body: JSON.stringify({ kategori_id: cid, status: normalizedStatus }),
+          body: JSON.stringify({ kategori_prospek_id: cid, status: normalizedStatus }),
         });
       } else {
         await apiRequest('/v1/prospek', {
           method: 'POST',
           body: JSON.stringify({
-            nama_prospek: outletName,
-            outlet_id: audit.outlet_id,
-            nama_pemilik: outlet.nama_pemilik || outlet.pemilik || '',
-            telepon: outlet.telepon || '',
-            alamat: outlet.alamat || '',
-            area_id: outlet.area_id,
-            sales_id: audit.sales_id,
-            kategori_id: cid,
+            nama_toko: outletName,
+            nama_pemilik: outlet.nama_pemilik || outlet.pemilik || null,
+            kontak: outlet.kontak || outlet.telepon || null,
+            alamat: outlet.alamat || '-',
+            area_kerja_id: Number(outlet.area_kerja_id ?? outlet.area_id),
+            penanggung_jawab_sales_id: Number(audit.sales_id),
+            kategori_prospek_id: cid,
             status: normalizedStatus,
-            sumber: 'audit_lapangan',
-            tanggal: todayISO(),
-            catatan: audit.catatan || '',
+            catatan: audit.catatan || null,
           }),
         });
       }
@@ -303,7 +305,7 @@ export default function AuditDetailDialog({ open, auditId, onClose, canClassify 
             <KV label="Outlet" value={outletName} />
             <KV label="Area Kerja" value={areaName} />
             <KV label="Sales Penanggung Jawab" value={salesName} />
-            <KV label="Tanggal Audit" value={audit.tanggal_audit || audit.tanggal || '-'} />
+            <KV label="Tanggal Audit" value={String(audit.waktu_audit || audit.tanggal_audit || audit.tanggal || '-').slice(0, 16)} />
             {effCat && (
               <KV label="Klasifikasi Prospek" value={effCat.nama_kategori || effCat.nama} />
             )}
@@ -314,8 +316,8 @@ export default function AuditDetailDialog({ open, auditId, onClose, canClassify 
                   <Typography variant="body2" fontWeight={600}>{skor}/100</Typography>
                   <StatusChip
                     kind="active"
-                    status={skor >= 80 ? 'active' : 'inactive'}
-                    label={skor >= 80 ? 'Aktif' : 'Tidak Aktif'}
+                    status={skor >= 75 ? 'active' : 'inactive'}
+                    label={skor >= 75 ? 'Baik' : 'Perlu Evaluasi'}
                   />
                 </Stack>
               }
@@ -323,7 +325,7 @@ export default function AuditDetailDialog({ open, auditId, onClose, canClassify 
             <LinearProgress
               variant="determinate"
               value={skor}
-              color={skor >= 80 ? 'success' : skor >= 60 ? 'warning' : 'error'}
+              color={skor >= 75 ? 'success' : skor >= 50 ? 'warning' : 'error'}
               sx={{ height: 6, borderRadius: 1, mb: 0 }}
             />
           </Box>
@@ -353,9 +355,9 @@ export default function AuditDetailDialog({ open, auditId, onClose, canClassify 
                 >
                   <Box sx={{ pr: 1 }}>
                     <Typography variant="body2" fontSize={13} fontWeight={500}>{c.item}</Typography>
-                    {Number(c.weight) > 1 && (
-                      <Typography variant="caption" color="text.secondary">Bobot penilaian: {c.weight}x</Typography>
-                    )}
+                    <Typography variant="caption" color="text.secondary">
+                      Bobot: {c.weight}x {type !== 'text' ? `• Poin: ${c.score}/${maxS}` : ''}
+                    </Typography>
                   </Box>
                   {type === 'text' ? (
                     <Typography variant="caption" fontWeight={600} sx={{ bgcolor: 'background.paper', px: 1, py: 0.4, borderRadius: 1, border: '1px solid', borderColor: 'divider' }}>
@@ -388,15 +390,13 @@ export default function AuditDetailDialog({ open, auditId, onClose, canClassify 
               </TableHead>
               <TableBody>
                 {stockItems.map((x) => {
-                  const legacyBad = x.systemStock != null && x.systemStock >= 100 && x.actualStock <= 50 && x.stockStatus === undefined;
-                  const ref = legacyBad ? null : x.systemStock;
                   const actual = Number(x.actualStock ?? 0);
                   const health = getOutletStockHealth(actual);
-                  const movement = formatStockMovement({ systemStock: ref, actualStock: actual });
+                  const movement = formatStockMovement({ systemStock: x.systemStock, actualStock: actual });
                   return (
                     <TableRow key={x.productId}>
                       <TableCell sx={{ fontSize: 13 }}>{x.name}</TableCell>
-                      <TableCell align="right" sx={{ fontSize: 13 }}>{ref != null ? `${ref} pcs` : '-'}</TableCell>
+                      <TableCell align="right" sx={{ fontSize: 13 }}>{x.systemStock != null ? `${x.systemStock} pcs` : '-'}</TableCell>
                       <TableCell align="right" sx={{ fontSize: 13 }}>{actual} pcs</TableCell>
                       <TableCell align="center" sx={{ fontSize: 12 }}>
                         <Stack direction="row" spacing={0.5} alignItems="center" justifyContent="center">
@@ -457,7 +457,7 @@ export default function AuditDetailDialog({ open, auditId, onClose, canClassify 
                   <TextField
                     select
                     size="small"
-                    label="Kategori Prospek"
+                    label="Kategori Prospek *"
                     value={catId}
                     onChange={(e) => setCatId(e.target.value)}
                   >
@@ -503,17 +503,9 @@ export default function AuditDetailDialog({ open, auditId, onClose, canClassify 
             px: { xs: 1.5, sm: 3 },
           }}
         >
-          {canClassify && (
-            <Button
-              variant="outlined"
-              color="primary"
-              disabled={saving}
-              onClick={saveClassification}
-              sx={{ justifyContent: 'flex-start', borderRadius: 1, textTransform: 'none', py: 0.75, width: '100%' }}
-            >
-              {saving ? 'Menyimpan...' : 'Simpan Klasifikasi'}
-            </Button>
-          )}
+          <Button variant="outlined" color="inherit" onClick={onClose} fullWidth>
+            Tutup
+          </Button>
         </DialogActions>
       </Dialog>
 

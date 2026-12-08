@@ -73,8 +73,10 @@ export default function App() {
                   <Route path="master/gudang/:id" element={<GudangDetail />} />
                   <Route path="master/produk" element={<EntityPage key="produk" slug="produk" />} />
                   <Route path="master/supplier" element={<EntityPage key="supplier" slug="supplier" />} />
-                  <Route path="master/kategori-prospek" element={<EntityPage key="kategori-prospek" slug="kategori-prospek" />} />
+                  <Route path="master/prospek" element={<Prospek />} />
+                  <Route path="master/kategori-prospek" element={<Navigate to="/dashboard/master/prospek" replace />} />
                   <Route path="master/tugas" element={<EntityPage key="tugas" slug="tugas" />} />
+                  <Route path="prospek" element={<Navigate to="/dashboard/master/prospek" replace />} />
 
                   {/* Khusus Admin & Supervisor */}
                   <Route element={<RequireRole roles={['admin', 'supervisor']} />}>
@@ -83,11 +85,6 @@ export default function App() {
                     <Route path="quotations" element={<QuoteDesktop />} />
                     <Route path="audit" element={<AuditDesktop />} />
                     <Route path="gps" element={<GpsDesktop />} />
-                  </Route>
-
-                  {/* Khusus Supervisor (klasifikasi & data prospek) */}
-                  <Route element={<RequireRole roles={['supervisor']} />}>
-                    <Route path="prospek" element={<Prospek />} />
                   </Route>
                 </Route>
               </Route>

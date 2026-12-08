@@ -34,6 +34,7 @@ export const DEFAULT_AUDIT_TEMPLATE = {
     id: idx + 1,
     pertanyaan,
     tipe_pertanyaan: 'scale_3',
+    bobot_nilai: 1,
     bobot: 1,
     wajib: true,
     urutan: idx + 1,
@@ -63,7 +64,6 @@ export function normalizeProspectStatus(status) {
   return PROSPECT_STATUSES.includes(status) ? status : 'Prospek';
 }
 
-/* Ambil daftar seluruh versi template kuesioner beserta pertanyaannya dari audit_questions */
 export function getAuditTemplates(db) {
   const rawList = Array.isArray(db?.audit_templates) && db.audit_templates.length
     ? db.audit_templates
@@ -84,13 +84,11 @@ export function getAuditTemplates(db) {
     .sort((a, b) => (b.versi || 1) - (a.versi || 1));
 }
 
-/* Ambil template kuesioner aktif saat ini */
 export function getActiveAuditTemplate(db) {
   const list = getAuditTemplates(db);
   return list.find((t) => t.status === 'active') || list[0] || DEFAULT_AUDIT_TEMPLATE;
 }
 
-/* Cek apakah versi template sudah pernah dipakai di laporan audit atau jadwal tugas */
 export function isTemplateLocked(db, tpl) {
   if (!tpl) return { locked: false, auditCount: 0, taskCount: 0 };
   const audits = db?.audit_survey || [];
@@ -112,25 +110,32 @@ export function isTemplateLocked(db, tpl) {
 
 export function formatChecklistAnswer(item) {
   if (!item) return '-';
-  if (item.answerLabel) return item.answerLabel;
-  const type = item.tipe_pertanyaan || item.type || 'scale_3';
-  const val = item.jawaban_teks ?? item.value;
+  if (item.answerLabel && item.answerLabel !== '-') return item.answerLabel;
+  const type = item.tipe_pertanyaan || item.tipe_jawaban || item.type || 'scale_3';
+  const val = item.jawaban_teks ?? item.value ?? item.answer;
   const score = item.skor_diperoleh ?? item.score;
   if (type === 'text') return String(val ?? '').trim() || '-';
-  if (type === 'yes_no') return val === 'yes' || val === 'Ya' || score === 3 ? 'Ya' : 'Tidak';
-  if (type === 'scale_5') return `${val ?? score ?? 0}/5`;
+  if (type === 'yes_no') {
+    const low = String(val ?? '').toLowerCase();
+    return low === 'yes' || low === 'ya' || Number(score) >= 3 ? 'Ya' : 'Tidak';
+  }
+  if (type === 'scale_5') {
+    const num = Number(String(val ?? score ?? 0).split('/')[0]) || 0;
+    return `${num}/5`;
+  }
+  if (val && ['Baik', 'Cukup', 'Kurang'].includes(String(val))) return String(val);
   return checkLabel(Number(score));
 }
 
-/* Susun snapshot jawaban checklist */
+/* Susun snapshot jawaban checklist dengan dukungan bobot_nilai / bobot / weight */
 export function buildChecklistSnapshot(questions = [], answers = {}) {
   return questions.map((q, idx) => {
     const key = q.id || String(idx);
     const raw = answers[key] ?? answers[idx];
-    const type = q.tipe_pertanyaan || q.type || 'scale_3';
+    const type = q.tipe_pertanyaan || q.tipe_jawaban || q.type || 'scale_3';
     const label = q.pertanyaan || q.label || '';
-    const weight = Math.max(1, Number(q.bobot ?? q.weight) || 1);
-    const required = (q.wajib ?? q.required) !== false;
+    const weight = Math.max(1, Number(q.bobot_nilai ?? q.bobot ?? q.weight) || 1);
+    const required = (q.is_mandatory ?? q.wajib ?? q.required) !== false;
 
     if (type === 'text') {
       const val = String(raw ?? '').trim();
@@ -139,6 +144,7 @@ export function buildChecklistSnapshot(questions = [], answers = {}) {
         pertanyaan: label,
         tipe_pertanyaan: type,
         bobot: weight,
+        bobot_nilai: weight,
         wajib: required,
         jawaban_teks: val,
         skor_diperoleh: 0,
@@ -149,17 +155,18 @@ export function buildChecklistSnapshot(questions = [], answers = {}) {
 
     if (type === 'yes_no') {
       const isYes = raw === 'yes' || raw === 'Ya' || raw === 3 || raw === true;
-      const score = raw == null ? 0 : (isYes ? 3 : 1);
+      const score = raw == null || raw === '' ? 0 : (isYes ? 3 : 1);
       return {
         question_id: key,
         pertanyaan: label,
         tipe_pertanyaan: type,
         bobot: weight,
+        bobot_nilai: weight,
         wajib: required,
-        jawaban_teks: raw == null ? '' : (isYes ? 'Ya' : 'Tidak'),
+        jawaban_teks: raw == null || raw === '' ? '' : (isYes ? 'Ya' : 'Tidak'),
         skor_diperoleh: score,
         maxScore: 3,
-        answerLabel: raw == null ? '-' : (isYes ? 'Ya' : 'Tidak'),
+        answerLabel: raw == null || raw === '' ? '-' : (isYes ? 'Ya' : 'Tidak'),
       };
     }
 
@@ -170,6 +177,7 @@ export function buildChecklistSnapshot(questions = [], answers = {}) {
         pertanyaan: label,
         tipe_pertanyaan: type,
         bobot: weight,
+        bobot_nilai: weight,
         wajib: required,
         jawaban_teks: num ? String(num) : '',
         skor_diperoleh: num,
@@ -184,6 +192,7 @@ export function buildChecklistSnapshot(questions = [], answers = {}) {
       pertanyaan: label,
       tipe_pertanyaan: 'scale_3',
       bobot: weight,
+      bobot_nilai: weight,
       wajib: required,
       jawaban_teks: checkLabel(num),
       skor_diperoleh: num,
@@ -193,10 +202,10 @@ export function buildChecklistSnapshot(questions = [], answers = {}) {
   });
 }
 
-/* Hitung skor 0–100 */
+/* Hitung skor 0–100 berbobot */
 export function auditScore(checklist) {
   if (!checklist?.length) return 0;
-  const scoredItems = checklist.filter((c) => (c.tipe_pertanyaan || c.type || 'scale_3') !== 'text');
+  const scoredItems = checklist.filter((c) => (c.tipe_pertanyaan || c.tipe_jawaban || c.type || 'scale_3') !== 'text');
   if (!scoredItems.length) {
     const filled = checklist.filter((c) => String(c.jawaban_teks ?? c.value ?? '').trim().length > 0).length;
     return Math.round((filled / checklist.length) * 100);
@@ -205,7 +214,7 @@ export function auditScore(checklist) {
   let earnedWeighted = 0;
   let maxWeighted = 0;
   scoredItems.forEach((c) => {
-    const w = Math.max(1, Number(c.bobot ?? c.weight) || 1);
+    const w = Math.max(1, Number(c.bobot_nilai ?? c.bobot ?? c.weight) || 1);
     const maxS = Number(c.maxScore) || 3;
     const curS = Math.max(0, Number(c.skor_diperoleh ?? c.score) || 0);
     earnedWeighted += (curS / maxS) * w;
@@ -216,12 +225,10 @@ export function auditScore(checklist) {
   return Math.round((earnedWeighted / maxWeighted) * 100);
 }
 
-/* Satu submit per outlet per kunjungan (per tanggal) */
 export function findSubmittedAudit(db, outletId, date = todayISO()) {
   return (db?.audit_survey || []).find((a) => a.outlet_id === outletId && a.tanggal === date);
 }
 
-/* Hitung acuan riwayat stok produk di outlet terkait dari audit_stock_take & order_details */
 export function getOutletProductRefStock(db, outletId, produkId) {
   if (!outletId || !produkId) return null;
 
@@ -293,7 +300,6 @@ const xmlEsc = (v) =>
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
 
-/* Ekspor hasil audit ke CSV */
 export function exportAuditsCsv(db, rowsOverride = null) {
   const rows = Array.isArray(rowsOverride) ? rowsOverride : [...(db.audit_survey || [])].reverse();
   if (!rows.length) return 0;
@@ -305,14 +311,6 @@ export function exportAuditsCsv(db, rowsOverride = null) {
   const tplOf = (id) => (db.audit_templates || []).find((t) => t.id === id) || DEFAULT_AUDIT_TEMPLATE;
   const qLabel = (qid) => (db.audit_questions || []).find((q) => q.id === qid)?.pertanyaan || `Pertanyaan #${qid}`;
 
-  const prospectStatusOf = (a) => {
-    const linked = (db.prospek || []).find(
-      (p) => (a.prospek_id != null && p.id === a.prospek_id) || (a.outlet_id != null && p.outlet_id === a.outlet_id)
-    );
-    if (linked) return normalizeProspectStatus(linked.status);
-    return normalizeProspectStatus(a.status_prospek) || '-';
-  };
-
   const header = [
     'No Audit', 'Tanggal', 'Versi Form', 'Nama Template', 'Sales', 'Outlet', 'Area',
     'Skor', 'Jumlah Foto', 'Temuan Stok Kritis/Habis', 'Kategori Prospek', 'Status Prospek',
@@ -322,26 +320,26 @@ export function exportAuditsCsv(db, rowsOverride = null) {
   const lines = rows.map((a) => {
     const o = outletOf(a.outlet_id);
     const tpl = tplOf(a.template_id);
-    const stocks = (db.audit_stock_take || []).filter((s) => s.survey_id === a.id);
-    const answers = (db.audit_answers || []).filter((ans) => ans.survey_id === a.id);
-    const dev = stocks.filter((x) => Number(x.stok_aktual) <= 10).length;
+    const stocks = a.stocks || (db.audit_stock_take || []).filter((s) => s.survey_id === a.id);
+    const answers = a.answers || (db.audit_answers || []).filter((ans) => ans.survey_id === a.id);
+    const dev = stocks.filter((x) => Number(x.stok_fisik ?? x.stok_aktual) <= 10).length;
     const summary = answers
-      .map((c) => `${qLabel(c.question_id)}: ${c.jawaban_teks || checkLabel(c.skor_diperoleh)}`)
+      .map((c) => `${c.question?.pertanyaan || qLabel(c.question_id)}: ${c.jawaban_teks || checkLabel(c.skor_diperoleh)}`)
       .join(' | ');
 
     return [
-      a.no_audit,
+      a.nomor_audit || a.no_audit,
       a.tanggal,
       `v${tpl.versi || 1}`,
-      tpl.nama,
-      salesName(a.sales_id),
-      o.nama || '-',
-      areaName(o.area_id),
-      `${a.skor_total ?? 0}/100`,
-      (a.photos || []).length,
+      a.template?.judul_form || tpl.nama,
+      a.sales_nama || salesName(a.sales_id),
+      a.outlet_nama || o.nama_outlet || o.nama || '-',
+      areaName(o.area_kerja_id ?? o.area_id),
+      `${a.skor ?? a.total_skor ?? 0}/100`,
+      (a.foto || a.photos || []).length,
       dev,
-      catName(a.kategori_prospek_id),
-      prospectStatusOf(a),
+      a.kategori_nama || catName(a.kategori_prospek_id),
+      a.status_prospek || 'Prospek',
       summary,
       (a.catatan || '').replace(/[\r\n;]+/g, ' '),
     ].map(csvCell).join(';');
@@ -358,7 +356,6 @@ export function exportAuditsCsv(db, rowsOverride = null) {
   return rows.length;
 }
 
-/* Ekspor hasil audit ke Microsoft Excel (.xls SpreadsheetML) */
 export function exportAuditsExcel(db, rowsOverride = null) {
   const rows = Array.isArray(rowsOverride) ? rowsOverride : [...(db.audit_survey || [])].reverse();
   if (!rows.length) return 0;
@@ -369,7 +366,7 @@ export function exportAuditsExcel(db, rowsOverride = null) {
   const catName = (id) => (db.kategori_prospek || []).find((c) => c.id === id)?.nama || '-';
   const tplOf = (id) => (db.audit_templates || []).find((t) => t.id === id) || DEFAULT_AUDIT_TEMPLATE;
   const qLabel = (qid) => (db.audit_questions || []).find((q) => q.id === qid)?.pertanyaan || `Pertanyaan #${qid}`;
-  const prodName = (pid) => (db.produk || []).find((p) => p.id === pid)?.nama || `Produk #${pid}`;
+  const prodName = (pid) => (db.produk || []).find((p) => p.id === pid)?.nama_produk || `Produk #${pid}`;
 
   const cellStr = (v, style = 'sBody') => `<Cell ss:StyleID="${style}"><Data ss:Type="String">${xmlEsc(v)}</Data></Cell>`;
   const cellNum = (v, style = 'sNum') => `<Cell ss:StyleID="${style}"><Data ss:Type="Number">${Number(v) || 0}</Data></Cell>`;
@@ -382,21 +379,21 @@ export function exportAuditsExcel(db, rowsOverride = null) {
   const summaryRows = rows.map((a) => {
     const o = outletOf(a.outlet_id);
     const tpl = tplOf(a.template_id);
-    const stocks = (db.audit_stock_take || []).filter((s) => s.survey_id === a.id);
-    const dev = stocks.filter((x) => Number(x.stok_aktual) <= 10).length;
+    const stocks = a.stocks || (db.audit_stock_take || []).filter((s) => s.survey_id === a.id);
+    const dev = stocks.filter((x) => Number(x.stok_fisik ?? x.stok_aktual) <= 10).length;
     return `<Row>${[
-      cellStr(a.no_audit),
+      cellStr(a.nomor_audit || a.no_audit),
       cellStr(a.tanggal),
       cellStr(`v${tpl.versi || 1}`),
-      cellStr(tpl.nama),
-      cellStr(salesName(a.sales_id)),
-      cellStr(o.nama || '-'),
-      cellStr(areaName(o.area_id)),
-      cellNum(a.skor_total),
-      cellNum((a.photos || []).length),
+      cellStr(a.template?.judul_form || tpl.nama),
+      cellStr(a.sales_nama || salesName(a.sales_id)),
+      cellStr(a.outlet_nama || o.nama_outlet || o.nama || '-'),
+      cellStr(areaName(o.area_kerja_id ?? o.area_id)),
+      cellNum(a.skor ?? a.total_skor),
+      cellNum((a.foto || a.photos || []).length),
       cellNum(dev),
-      cellStr(catName(a.kategori_prospek_id)),
-      cellStr(a.status_prospek || '-'),
+      cellStr(a.kategori_nama || catName(a.kategori_prospek_id)),
+      cellStr(a.status_prospek || 'Prospek'),
       cellStr((a.catatan || '').replace(/[\r\n]+/g, ' ')),
     ].join('')}</Row>`;
   }).join('');
@@ -407,35 +404,35 @@ export function exportAuditsExcel(db, rowsOverride = null) {
 
   const detailRows = [];
   rows.forEach((a) => {
-    const oName = outletOf(a.outlet_id).nama || '-';
+    const oName = a.outlet_nama || outletOf(a.outlet_id).nama_outlet || '-';
     const tpl = tplOf(a.template_id);
     const ver = `v${tpl.versi || 1}`;
-    const answers = (db.audit_answers || []).filter((ans) => ans.survey_id === a.id);
-    const stocks = (db.audit_stock_take || []).filter((s) => s.survey_id === a.id);
+    const answers = a.answers || (db.audit_answers || []).filter((ans) => ans.survey_id === a.id);
+    const stocks = a.stocks || (db.audit_stock_take || []).filter((s) => s.survey_id === a.id);
 
     answers.forEach((c) => {
       detailRows.push(`<Row>${[
-        cellStr(a.no_audit),
+        cellStr(a.nomor_audit || a.no_audit),
         cellStr(a.tanggal),
         cellStr(ver),
         cellStr(oName),
         cellStr('Checklist Kuesioner'),
-        cellStr(qLabel(c.question_id)),
+        cellStr(c.question?.pertanyaan || qLabel(c.question_id)),
         cellStr(c.jawaban_teks || checkLabel(c.skor_diperoleh)),
-        cellStr(`Skor: ${c.skor_diperoleh ?? 0}`),
+        cellStr(`Skor Berbobot: ${c.skor_diperoleh ?? 0}`),
       ].join('')}</Row>`);
     });
     stocks.forEach((s) => {
-      const selisih = Number(s.selisih ?? (s.stok_aktual - s.stok_sistem));
+      const actual = Number(s.stok_fisik ?? s.stok_aktual ?? 0);
       detailRows.push(`<Row>${[
-        cellStr(a.no_audit),
+        cellStr(a.nomor_audit || a.no_audit),
         cellStr(a.tanggal),
         cellStr(ver),
         cellStr(oName),
         cellStr('Stock-Take Produk'),
-        cellStr(prodName(s.produk_id)),
-        cellStr(`Aktual: ${s.stok_aktual} (Sistem: ${s.stok_sistem})`),
-        cellStr(selisih === 0 ? 'Sesuai' : `Selisih ${selisih > 0 ? '+' : ''}${selisih} unit`),
+        cellStr(s.produk?.nama_produk || prodName(s.produk_id)),
+        cellStr(`Stok Fisik: ${actual} unit`),
+        cellStr(s.keterangan || '-'),
       ].join('')}</Row>`);
     });
   });
