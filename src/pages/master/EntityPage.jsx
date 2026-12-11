@@ -110,6 +110,12 @@ function nextAutoCode(rows, field, prefix) {
   return `${prefix}-${String(max + 1).padStart(3, '0')}`;
 }
 
+function blurActiveElement() {
+  if (document.activeElement instanceof HTMLElement) {
+    document.activeElement.blur();
+  }
+}
+
 export default function EntityPage({ slug }) {
   if (slug === 'produk') return <ProdukPage />;
   if (slug === 'perusahaan') return <PerusahaanPage />;
@@ -285,12 +291,14 @@ function EntityPageInner({ slug }) {
   };
 
   const openCreate = () => {
+    blurActiveElement();
     captureScrollPos();
     resetForm();
     setFormOpen(true);
   };
 
   const openEdit = (rec) => {
+    blurActiveElement();
     captureScrollPos();
     const init = {};
     cfg.fields.forEach((f) => {
@@ -926,6 +934,48 @@ function EntityPageInner({ slug }) {
             </Stack>
 
             <DetailGrid items={detailItems} columns={2} />
+
+            {detailRow.usage && typeof detailRow.usage === 'object' && (
+              <Box>
+                <Typography
+                  variant="caption"
+                  sx={{
+                    display: 'block',
+                    fontWeight: 800,
+                    letterSpacing: '0.04em',
+                    color: 'text.secondary',
+                    textTransform: 'uppercase',
+                    mb: 1,
+                  }}
+                >
+                  Status Penggunaan Data
+                </Typography>
+                {Object.values(detailRow.usage).some((n) => Number(n) > 0) ? (
+                  <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
+                    {Object.entries(detailRow.usage)
+                      .filter(([, count]) => Number(count) > 0)
+                      .map(([key, count]) => (
+                        <Chip
+                          key={key}
+                          size="small"
+                          variant="outlined"
+                          color="primary"
+                          label={`${count} ${key}`}
+                          sx={{
+                            borderRadius: '6px',
+                            fontWeight: 700,
+                            bgcolor: 'rgba(37, 99, 235, 0.04)',
+                          }}
+                        />
+                      ))}
+                  </Stack>
+                ) : (
+                  <Typography variant="caption" color="text.secondary" sx={{ fontStyle: 'italic' }}>
+                    Belum digunakan pada transaksi atau relasi mana pun (aman untuk dihapus permanen).
+                  </Typography>
+                )}
+              </Box>
+            )}
           </Stack>
         )}
       </DialogContent>
@@ -1199,7 +1249,11 @@ function EntityPageInner({ slug }) {
                       <Tooltip title={cfg.detailPage ? 'Lihat Inventaris Gudang' : 'Detail Data'}>
                         <IconButton
                           size="small"
-                          onClick={() => (cfg.detailPage ? navigate(`${cfg.detailPage}/${r.id}`) : setDetailRow(r))}
+                          onClick={() => {
+                            blurActiveElement();
+                            if (cfg.detailPage) navigate(`${cfg.detailPage}/${r.id}`);
+                            else setDetailRow(r);
+                          }}
                           sx={{ '&:hover': { color: 'primary.main' } }}
                         >
                           <VisibilityRoundedIcon fontSize="small" />
@@ -1216,13 +1270,23 @@ function EntityPageInner({ slug }) {
                             <IconButton
                               size="small"
                               color={r.status === 'active' ? 'warning' : 'success'}
-                              onClick={() => setConfirmToggle(r)}
+                              onClick={() => {
+                                blurActiveElement();
+                                setConfirmToggle(r);
+                              }}
                             >
                               {r.status === 'active' ? <LockRoundedIcon fontSize="small" /> : <LockOpenRoundedIcon fontSize="small" />}
                             </IconButton>
                           </Tooltip>
                           <Tooltip title="Hapus">
-                            <IconButton size="small" color="error" onClick={() => setConfirmDelete(r)}>
+                            <IconButton
+                              size="small"
+                              color="error"
+                              onClick={() => {
+                                blurActiveElement();
+                                setConfirmDelete(r);
+                              }}
+                            >
                               <DeleteRoundedIcon fontSize="small" />
                             </IconButton>
                           </Tooltip>

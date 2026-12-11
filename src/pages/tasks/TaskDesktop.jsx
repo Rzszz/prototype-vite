@@ -108,6 +108,7 @@ function normalizeTask(t, areasList = [], outletsList = []) {
 
 /* ============ Dialog: BUAT JADWAL TUGAS ============ */
 function CreateScheduleDialog({ open, onClose, salesList, outletsList, areasList, jenisTugasList, onSuccess }) {
+  const { user } = useAuth();
   const { toast } = useToast();
 
   const [salesId, setSalesId] = useState('');
@@ -118,10 +119,17 @@ function CreateScheduleDialog({ open, onClose, salesList, outletsList, areasList
   const [errors, setErrors] = useState({});
   const [saving, setSaving] = useState(false);
 
-  const activeSales = useMemo(
-    () => salesList.filter((s) => (s.status || 'active') === 'active'),
-    [salesList]
-  );
+  const currentSupervisorId = user?.supervisor_id ?? user?.supervisor?.id ?? null;
+
+  const activeSales = useMemo(() => {
+    const allActive = salesList.filter((s) => (s.status || 'active') === 'active');
+    if (!currentSupervisorId) return allActive;
+
+    const myTeam = allActive.filter(
+      (s) => Number(s.supervisor_id ?? s.supervisor?.id) === Number(currentSupervisorId)
+    );
+    return myTeam.length > 0 ? myTeam : allActive;
+  }, [salesList, currentSupervisorId]);
 
   const activeJenis = useMemo(
     () => jenisTugasList.filter((j) => (j.status || 'active') === 'active'),
@@ -143,15 +151,31 @@ function CreateScheduleDialog({ open, onClose, salesList, outletsList, areasList
   const areaOutlets = useMemo(() => {
     if (!selectedSales) return [];
     const salesAreaId = Number(selectedSales.area_kerja_id ?? selectedSales.area_id);
-    return outletsList.filter(
-      (o) =>
-        (o.status || 'active') === 'active' &&
-        Number(o.area_kerja_id ?? o.area_id) === salesAreaId
-    );
+    const targetSalesId = Number(selectedSales.id);
+
+    return outletsList.filter((o) => {
+      if ((o.status || 'active') !== 'active') return false;
+      const outletAreaId = Number(o.area_kerja_id ?? o.area_id);
+      const outletSalesId = Number(o.sales_id ?? o.sales?.id);
+
+      return (
+        (targetSalesId > 0 && outletSalesId === targetSalesId) ||
+        (salesAreaId > 0 && outletAreaId === salesAreaId)
+      );
+    });
   }, [outletsList, selectedSales]);
 
   const toggleOutlet = (id) => {
     setOutletIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+    setErrors((p) => ({ ...p, outlets: '' }));
+  };
+
+  const toggleAllOutlets = () => {
+    if (outletIds.length === areaOutlets.length) {
+      setOutletIds([]);
+    } else {
+      setOutletIds(areaOutlets.map((o) => o.id));
+    }
     setErrors((p) => ({ ...p, outlets: '' }));
   };
 
@@ -176,7 +200,7 @@ function CreateScheduleDialog({ open, onClose, salesList, outletsList, areasList
               outlet_id: Number(outlet_id),
               jenis_tugas_id: Number(jenisTugasId),
               tanggal_tugas: tanggal,
-              catatan_tugas: catatan.trim() || null,
+              catatan: catatan.trim() || null,
             }),
           })
         )
@@ -216,13 +240,14 @@ function CreateScheduleDialog({ open, onClose, salesList, outletsList, areasList
                   setErrors((p) => ({ ...p, salesId: '' }));
                 }}
                 error={Boolean(errors.salesId)}
-                helperText={errors.salesId || 'Daftar otomatis hanya menampilkan Sales di bawah Supervisor Anda.'}
+                helperText={errors.salesId || 'Menampilkan Sales di bawah tim Supervisor Anda.'}
               >
                 {activeSales.map((s) => {
                   const areaObj = areasList.find((a) => Number(a.id) === Number(s.area_kerja_id ?? s.area_id));
+                  const areaLabel = s.area_kerja?.nama_wilayah || areaObj?.nama_wilayah || areaObj?.nama || '';
                   return (
                     <MenuItem key={s.id} value={String(s.id)}>
-                      {s.nama} — {areaObj?.nama_wilayah || areaObj?.nama || ''}
+                      {s.nama}{areaLabel ? ` — ${areaLabel}` : ''}
                     </MenuItem>
                   );
                 })}
@@ -264,26 +289,39 @@ function CreateScheduleDialog({ open, onClose, salesList, outletsList, areasList
               ))}
             </TextField>
             <Box sx={{ mt: 1.5 }}>
-              <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 0.5 }}>
-                Outlet Tujuan (sesuai Area Kerja sales) *
-              </Typography>
-              <Box sx={{ maxHeight: 200, overflowY: 'auto', border: '1px solid', borderColor: 'divider', borderRadius: 1.5, p: 1 }}>
+              <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mb: 0.5 }}>
+                <Typography variant="caption" color="text.secondary">
+                  Outlet Tujuan ({areaOutlets.length} outlet tersedia untuk sales ini) *
+                </Typography>
+                {areaOutlets.length > 1 && (
+                  <Button size="small" onClick={toggleAllOutlets} sx={{ fontSize: 11, textTransform: 'none', py: 0 }}>
+                    {outletIds.length === areaOutlets.length ? 'Batal Pilih Semua' : 'Pilih Semua'}
+                  </Button>
+                )}
+              </Stack>
+              <Box sx={{ maxHeight: 220, overflowY: 'auto', border: '1px solid', borderColor: 'divider', borderRadius: 1.5, p: 1 }}>
                 {areaOutlets.length ? (
-                  areaOutlets.map((o) => (
-                    <FormControlLabel
-                      key={o.id}
-                      control={<Checkbox size="small" checked={outletIds.includes(o.id)} onChange={() => toggleOutlet(o.id)} />}
-                      label={
-                        <Typography variant="body2">
-                          <b>{o.nama_outlet || o.nama}</b> <span style={{ color: '#64748b' }}>— {o.alamat}</span>
-                        </Typography>
-                      }
-                      sx={{ display: 'flex', m: 0, py: 0.25, alignItems: 'flex-start' }}
-                    />
-                  ))
+                  areaOutlets.map((o) => {
+                    const oArea = areasList.find((a) => Number(a.id) === Number(o.area_kerja_id ?? o.area_id));
+                    const oAreaName = o.area_kerja?.nama_wilayah || oArea?.nama_wilayah || oArea?.nama;
+                    return (
+                      <FormControlLabel
+                        key={o.id}
+                        control={<Checkbox size="small" checked={outletIds.includes(o.id)} onChange={() => toggleOutlet(o.id)} />}
+                        label={
+                          <Typography variant="body2">
+                            <b>{o.nama_outlet || o.nama}</b>
+                            {oAreaName ? <span style={{ color: '#2563eb', fontSize: 12 }}> [{oAreaName}]</span> : ''}
+                            {' '}<span style={{ color: '#64748b' }}>— {o.alamat}</span>
+                          </Typography>
+                        }
+                        sx={{ display: 'flex', m: 0, py: 0.25, alignItems: 'flex-start' }}
+                      />
+                    );
+                  })
                 ) : (
                   <Typography variant="caption" color="text.secondary" sx={{ p: 1 }}>
-                    Tidak ada outlet aktif di area sales ini.
+                    Tidak ada outlet aktif yang terikat pada sales atau area kerja ini.
                   </Typography>
                 )}
               </Box>
@@ -310,7 +348,7 @@ function CreateScheduleDialog({ open, onClose, salesList, outletsList, areasList
           Batal
         </Button>
         <Button variant="contained" onClick={submit} disabled={saving} sx={{ borderRadius: 1, fontWeight: 650, px: 2.5 }}>
-          {saving ? 'Mendistribusikan…' : 'Distribusikan Tugas'}
+          {saving ? 'Mendistribusikan…' : `Distribusikan Tugas${outletIds.length ? ` (${outletIds.length})` : ''}`}
         </Button>
       </DialogActions>
     </Dialog>
@@ -346,7 +384,7 @@ function EditTaskDialog({ open, task, jenisTugasList, onClose, onSuccess }) {
         body: JSON.stringify({
           tanggal_tugas: tanggal,
           jenis_tugas_id: jenisTugasId ? Number(jenisTugasId) : undefined,
-          catatan_tugas: catatan.trim() || null,
+          catatan: catatan.trim() || null,
         }),
       });
       toast('Jadwal tugas diperbarui.', 'success');
@@ -475,7 +513,7 @@ function TaskDetailDialog({ open, task, onClose, onEdit, isSupervisor }) {
 export default function TaskDesktop() {
   const { user } = useAuth();
   const { toast } = useToast();
-  const isSupervisor = user?.role === 'supervisor' || user?.role === 'admin';
+  const isSupervisor = String(user?.role || '').toLowerCase() === 'supervisor';
 
   const [tasks, setTasks] = useState([]);
   const [salesList, setSalesList] = useState([]);
@@ -497,13 +535,14 @@ export default function TaskDesktop() {
     try {
       const params = new URLSearchParams();
       if (dateFilter) params.set('tanggal_tugas', dateFilter);
+      params.set('per_page', '100');
 
       const [tRes, sRes, oRes, aRes, jRes] = await Promise.all([
         apiRequest(`/v1/tugas?${params.toString()}`),
-        apiRequest('/v1/sales').catch(() => []),
-        apiRequest('/v1/outlet').catch(() => []),
-        apiRequest('/v1/area-kerja').catch(() => []),
-        apiRequest('/v1/jenis-tugas').catch(() => []),
+        apiRequest('/v1/sales?all=1').catch(() => apiRequest('/v1/sales?per_page=100').catch(() => [])),
+        apiRequest('/v1/outlet?all=1').catch(() => apiRequest('/v1/outlet?per_page=100').catch(() => [])),
+        apiRequest('/v1/area-kerja?all=1').catch(() => apiRequest('/v1/area-kerja?per_page=100').catch(() => [])),
+        apiRequest('/v1/jenis-tugas?all=1').catch(() => apiRequest('/v1/jenis-tugas?per_page=100').catch(() => [])),
       ]);
 
       const salesItems = unwrapPaginated(sRes).items;
