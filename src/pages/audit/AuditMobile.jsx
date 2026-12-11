@@ -81,15 +81,9 @@ function isRecordActive(status) {
   return ['active', 'aktif', '1', 'true', 'ya'].includes(String(status).toLowerCase().trim());
 }
 
-/* Kolom tinyint(1) dari MySQL bisa datang sebagai true/false, 1/0, atau '1'/'0' */
 const isTruthyFlag = (v) => v === true || v === 1 || v === '1';
 const isFalsyFlag = (v) => v === false || v === 0 || v === '0';
 
-/**
- * Samakan nilai audit_questions.tipe_jawaban dari database dengan 4 tipe yang dikenali form
- * dan auditUtils: scale_3, yes_no, scale_5, text. Tipe yang tidak dikenal jatuh ke scale_3
- * supaya tombol jawaban tetap tampil, dan nilai aslinya dicatat di console untuk dicek.
- */
 const KNOWN_TYPES = ['scale_3', 'yes_no', 'scale_5', 'text'];
 const warnedTypes = new Set();
 
@@ -103,7 +97,7 @@ function normalizeQuestionType(rawType) {
   if (!warnedTypes.has(t)) {
     warnedTypes.add(t);
     // eslint-disable-next-line no-console
-    console.warn(`[Audit] tipe_jawaban "${rawType}" tidak dikenali, dipakai scale_3. Samakan di Form Builder atau tambahkan di normalizeQuestionType.`);
+    console.warn(`[Audit] tipe_jawaban "${rawType}" tidak dikenali, dipakai scale_3.`);
   }
   return 'scale_3';
 }
@@ -117,13 +111,6 @@ const pickField = (obj, ...keys) => {
   return undefined;
 };
 
-/**
- * Susun answers sesuai AuditSurveyRequest: { question_id, jawaban_teks, skor_diperoleh }.
- * skor_diperoleh (kolom integer) dibagi proporsional ke bobot x nilai tiap jawaban,
- * sehingga jumlah seluruh poin = skor akhir skala 100 yang tampil di layar.
- * Membaca nama field lama maupun baru dari buildChecklistSnapshot (item/type/answer/score/weight
- * atau tipe_pertanyaan/bobot/jawaban_teks/skor_diperoleh).
- */
 function buildAnswerPayload(checklist, questions, totalScore) {
   const rows = checklist
     .map((c, idx) => {
@@ -150,7 +137,6 @@ function buildAnswerPayload(checklist, questions, totalScore) {
     return { question_id: r.qid, jawaban_teks: r.text, skor_diperoleh: pts };
   });
 
-  // Koreksi selisih pembulatan agar jumlah poin tepat sama dengan skor akhir
   const diff = target - assigned;
   if (diff !== 0 && sumWeighted > 0 && out.length > 0) {
     const bestIdx = rows.reduce((best, r, i) => (r.weighted > rows[best].weighted ? i : best), 0);
@@ -310,11 +296,16 @@ export default function AuditMobile() {
     [serverData.categories]
   );
   const activeAreas = useMemo(
-    () => serverData.areas.filter((a) => isRecordActive(a.status)),
+    () =>
+      serverData.areas
+        .filter((a) => isRecordActive(a.status))
+        .map((a) => ({
+          ...a,
+          label: a.nama_wilayah || a.nama_area || a.nama || `Area #${a.id}`,
+        })),
     [serverData.areas]
   );
 
-  /* Template aktif dari server (audit_form_templates + audit_questions) */
   const activeTemplate = useMemo(() => {
     const list = serverData.templates;
     const hasFlag = list.some((t) => t.is_active !== undefined && t.is_active !== null);
@@ -361,20 +352,20 @@ export default function AuditMobile() {
 
   const questions = activeTemplate.questions;
 
-  // Tangani query parameter ?tab=prospect&new=1 tanpa memicu loop render
   useEffect(() => {
     const tParam = searchParams.get('tab');
     const newParam = searchParams.get('new');
     if (tParam === 'prospect') {
       setHomeTab('prospect');
       if (newParam === '1') {
-        setLeadForm(emptyLeadForm(salesProfile?.area_id || activeAreas[0]?.id, activeCategories[0]?.id));
+        const defaultArea = salesProfile?.area_kerja_id || salesProfile?.area_id || activeAreas[0]?.id;
+        setLeadForm(emptyLeadForm(defaultArea, activeCategories[0]?.id));
         setLeadErr({});
         setDraft({ step: 'new_lead' });
         setSearchParams({ tab: 'prospect' }, { replace: true });
       }
     }
-  }, [searchParams, setSearchParams, salesProfile?.area_id, activeAreas, activeCategories]);
+  }, [searchParams, setSearchParams, salesProfile?.area_kerja_id, salesProfile?.area_id, activeAreas, activeCategories]);
 
   const outlet = serverData.outlets.find((o) => String(o.id) === String(draft?.outletId));
   const step = draft ? (draft.step === 'form' && !outlet && !loading ? 'outlet' : draft.step) : null;
@@ -399,7 +390,6 @@ export default function AuditMobile() {
       .map((c) => String(c.outlet_id ?? c.outletId))
   );
 
-  /* Koordinat kunjungan: titik check-in hari ini, cadangan titik outlet */
   const coordsFor = (outletId) => {
     const t = todayISO();
     const ck = [...serverData.checkins].reverse().find(
@@ -442,7 +432,7 @@ export default function AuditMobile() {
     .reverse();
 
   const myProspects = serverData.prospects
-    .filter((p) => String(p.sales_id ?? p.salesId) === String(salesId))
+    .filter((p) => String(p.penanggung_jawab_sales_id ?? p.sales_id ?? p.salesId) === String(salesId))
     .filter((p) => prospectFilter === 'all' || (p.status || 'Prospek') === prospectFilter)
     .slice()
     .reverse();
@@ -455,7 +445,7 @@ export default function AuditMobile() {
 
   const areaName = (id) => {
     const found = serverData.areas.find((a) => String(a.id) === String(id));
-    return found?.nama_area || found?.nama || found?.name || '-';
+    return found?.nama_wilayah || found?.nama_area || found?.nama || found?.name || '-';
   };
 
   const catOf = (id) => {
@@ -537,8 +527,8 @@ export default function AuditMobile() {
       const health = getOutletStockHealth(actualNum);
       return {
         produk_id: Number(p.id),
-        stok_fisik: actualNum,          // kolom audit_stock_take.stok_fisik
-        stok_aktual: actualNum,         // alias untuk request yang memakai nama ini
+        stok_fisik: actualNum,
+        stok_aktual: actualNum,
         stok_sistem: 0,
         selisih: 0,
         keterangan: String(health.label || '').slice(0, 100),
@@ -591,7 +581,8 @@ export default function AuditMobile() {
   const openNewLeadForm = () => {
     setCameraErr('');
     setLeadErr({});
-    setLeadForm(emptyLeadForm(salesProfile?.area_id || activeAreas[0]?.id, activeCategories[0]?.id));
+    const defaultArea = salesProfile?.area_kerja_id || salesProfile?.area_id || activeAreas[0]?.id;
+    setLeadForm(emptyLeadForm(defaultArea, activeCategories[0]?.id));
     setDraft({ step: 'new_lead' });
   };
 
@@ -630,12 +621,14 @@ export default function AuditMobile() {
         toast('Titik koordinat GPS toko prospek berhasil dikunci.', 'success');
       },
       () => {
-        const fallbackArea = serverData.areas.find((a) => String(a.id) === String(leadForm.areaId || salesProfile?.area_id));
-        if (fallbackArea?.lat && fallbackArea?.lng) {
+        const fallbackArea = serverData.areas.find((a) => String(a.id) === String(leadForm.areaId || salesProfile?.area_kerja_id || salesProfile?.area_id));
+        const fLat = fallbackArea?.latitude ?? fallbackArea?.lat;
+        const fLng = fallbackArea?.longitude ?? fallbackArea?.lng;
+        if (fLat && fLng) {
           setLeadForm((f) => ({
             ...f,
-            lat: String(fallbackArea.lat),
-            lng: String(fallbackArea.lng),
+            lat: String(fLat),
+            lng: String(fLng),
           }));
           toast('Izin GPS browser ditolak — menggunakan koordinat referensi Area Kerja.', 'info');
         } else {
@@ -679,8 +672,8 @@ export default function AuditMobile() {
 
     const dup = serverData.prospects.find(
       (p) =>
-        (p.nama_prospek || p.nama || '').trim().toLowerCase() === leadForm.name.trim().toLowerCase() &&
-        String(p.area_id) === String(leadForm.areaId)
+        (p.nama_toko || p.nama_prospek || p.nama || '').trim().toLowerCase() === leadForm.name.trim().toLowerCase() &&
+        String(p.area_kerja_id ?? p.area_id) === String(leadForm.areaId)
     );
     if (dup) errs.name = 'Toko prospek dengan nama ini sudah terdaftar di area kerja tersebut.';
 
@@ -692,21 +685,16 @@ export default function AuditMobile() {
     const lngNum = leadForm.lng !== '' ? Number(leadForm.lng) : null;
 
     const payload = {
-      nama_prospek: leadForm.name.trim(),
-      nama: leadForm.name.trim(),
+      nama_toko: leadForm.name.trim(),
       nama_pemilik: leadForm.owner.trim(),
-      pemilik: leadForm.owner.trim(),
-      telepon: cleanPhone,
+      kontak: cleanPhone,
       alamat: leadForm.address.trim(),
-      area_id: Number(leadForm.areaId),
-      sales_id: Number(salesId),
-      kategori_id: Number(leadForm.categoryId),
+      area_kerja_id: Number(leadForm.areaId),
+      penanggung_jawab_sales_id: Number(salesId) || null,
+      kategori_prospek_id: Number(leadForm.categoryId),
       status: 'Prospek',
-      sumber: 'mobile_sales',
-      tanggal: todayISO(),
-      lat: Number.isFinite(latNum) ? latNum : null,
-      lng: Number.isFinite(lngNum) ? lngNum : null,
-      foto: leadForm.photos,
+      latitude: Number.isFinite(latNum) ? latNum : null,
+      longitude: Number.isFinite(lngNum) ? lngNum : null,
       catatan: leadForm.note.trim() || null,
     };
 
@@ -725,7 +713,7 @@ export default function AuditMobile() {
         body: JSON.stringify(payload),
       });
       await loadData();
-      toast(`Toko prospek "${payload.nama_prospek}" berhasil didaftarkan.`, 'success');
+      toast(`Toko prospek "${payload.nama_toko}" berhasil didaftarkan.`, 'success');
       setHomeTab('prospect');
       setDraft(null);
     } catch (err) {
@@ -840,9 +828,13 @@ export default function AuditMobile() {
                 helperText={leadErr.areaId || ''}
                 fullWidth
               >
-                {activeAreas.map((a) => (
-                  <MenuItem key={a.id} value={String(a.id)}>{a.nama_area || a.nama}</MenuItem>
-                ))}
+                {activeAreas.length ? activeAreas.map((a) => (
+                  <MenuItem key={a.id} value={String(a.id)}>
+                    {a.kode_area ? `${a.kode_area} — ${a.label}` : a.label}
+                  </MenuItem>
+                )) : (
+                  <MenuItem value="" disabled>Master Area Kerja belum tersedia</MenuItem>
+                )}
               </TextField>
 
               <Button
@@ -1056,15 +1048,18 @@ export default function AuditMobile() {
             </Stack>
 
             {myProspects.length ? myProspects.map((p) => {
-              const cat = catOf(p.kategori_id);
+              const cat = catOf(p.kategori_prospek_id ?? p.kategori_id);
+              const areaText = p.area_kerja?.nama_wilayah || areaName(p.area_kerja_id ?? p.area_id);
+              const latVal = p.latitude ?? p.lat;
+              const lngVal = p.longitude ?? p.lng;
               return (
                 <Card key={p.id} elevation={0} sx={{ borderRadius: 1, border: '1px solid', borderColor: 'divider' }}>
                   <CardContent sx={{ p: 1.25, '&:last-child': { pb: 1.25 } }}>
                     <Stack direction="row" justifyContent="space-between" alignItems="flex-start" spacing={0.75}>
                       <Box sx={{ minWidth: 0 }}>
-                        <Typography fontWeight={700} fontSize={12} noWrap>{p.nama_prospek || p.nama}</Typography>
+                        <Typography fontWeight={700} fontSize={12} noWrap>{p.nama_toko || p.nama_prospek || p.nama}</Typography>
                         <Typography variant="caption" color="text.secondary" display="block" noWrap sx={{ fontSize: 9.5 }}>
-                          {p.nama_pemilik || p.pemilik || '-'} • {p.telepon || '-'} • {areaName(p.area_id)}
+                          {p.nama_pemilik || p.pemilik || '-'} • {p.kontak || p.telepon || '-'} • {areaText}
                         </Typography>
                       </Box>
                       <Stack direction="row" spacing={0.5} sx={{ flexShrink: 0 }}>
@@ -1076,9 +1071,9 @@ export default function AuditMobile() {
                     </Typography>
                     <Stack direction="row" justifyContent="space-between" alignItems="center" sx={{ mt: 0.6 }}>
                       <Chip size="small" label={p.status || 'Prospek'} sx={{ height: 18, fontSize: 10, borderRadius: 1 }} />
-                      {p.lat && p.lng && (
+                      {latVal && lngVal && (
                         <Typography variant="caption" color="text.secondary" sx={{ fontSize: 9.5 }}>
-                          GPS: {Number(p.lat).toFixed(4)}, {Number(p.lng).toFixed(4)}
+                          GPS: {Number(latVal).toFixed(4)}, {Number(lngVal).toFixed(4)}
                         </Typography>
                       )}
                     </Stack>

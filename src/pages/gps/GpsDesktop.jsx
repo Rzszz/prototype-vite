@@ -47,16 +47,22 @@ export default function GpsDesktop() {
   const loadGps = useCallback(async (showToast = false) => {
     setLoading(true);
     try {
-      const [gpsRes, areaRes, outletRes] = await Promise.all([
+      const [gpsRes, salesMasterRes, areaRes, outletRes] = await Promise.all([
         apiRequest('/v1/gps-monitoring'),
-        apiRequest('/v1/area-kerja').catch(() => []),
-        apiRequest('/v1/outlet').catch(() => []),
+        apiRequest('/v1/sales', { params: { all: 1 } }).catch(() => []),
+        apiRequest('/v1/area-kerja', { params: { all: 1 } }).catch(() => []),
+        apiRequest('/v1/outlet', { params: { all: 1 } }).catch(() => []),
       ]);
 
+      const salesMasterItems = unwrapPaginated(salesMasterRes).items;
       const areaItems = unwrapPaginated(areaRes).items;
       const outletItems = unwrapPaginated(outletRes).items;
       setAreas(areaItems);
       setOutlets(outletItems);
+
+      const salesMasterMap = new Map(
+        salesMasterItems.map((sm) => [Number(sm.id), sm])
+      );
 
       const rawItems = Array.isArray(gpsRes?.data)
         ? gpsRes.data
@@ -66,13 +72,34 @@ export default function GpsDesktop() {
       const uniqueSalesMap = new Map();
 
       rawItems.forEach((s, idx) => {
-        const rawId = s.sales_id ?? s.id ?? `unknown-${idx}`;
+        const rawId = s.sales_id ?? s.sales?.id ?? s.id ?? `unknown-${idx}`;
         const uniqueId = `sales-${rawId}`;
+        const masterSales = salesMasterMap.get(Number(rawId)) || {};
+        const nestedSales = s.sales || {};
+
+        const areaId =
+          s.area_kerja_id ??
+          s.area_id ??
+          nestedSales.area_kerja_id ??
+          masterSales.area_kerja_id;
 
         const areaObj =
           s.area_kerja ||
-          areaItems.find((a) => Number(a.id) === Number(s.area_kerja_id ?? s.area_id)) ||
+          nestedSales.area_kerja ||
+          masterSales.area_kerja ||
+          areaItems.find((a) => Number(a.id) === Number(areaId)) ||
           {};
+
+        const resolvedName =
+          s.nama_sales ||
+          nestedSales.nama ||
+          masterSales.nama ||
+          s.nama ||
+          `Sales #${rawId}`;
+
+        const resolvedNik =
+          s.nik || nestedSales.nik || masterSales.nik || '-';
+
         const lat = Number(s.latitude ?? s.lat ?? areaObj.latitude ?? -7.7956);
         const lng = Number(s.longitude ?? s.lng ?? areaObj.longitude ?? 110.3695);
         const isMock = Boolean(s.is_mock_location);
@@ -99,8 +126,8 @@ export default function GpsDesktop() {
         const normalizedItem = {
           id: uniqueId,
           rawSalesId: rawId,
-          nik: s.nik || '-',
-          nama: s.nama_sales || s.nama || 'Sales',
+          nik: resolvedNik,
+          nama: resolvedName,
           wilayah: areaObj.nama_wilayah || areaObj.nama || '-',
           status,
           lat,
@@ -156,10 +183,12 @@ export default function GpsDesktop() {
 
   const filteredSales = useMemo(() => {
     return salesList.filter((s) => {
+      const q = search.toLowerCase();
       const matchSearch =
-        !search ||
-        s.nama.toLowerCase().includes(search.toLowerCase()) ||
-        s.wilayah.toLowerCase().includes(search.toLowerCase());
+        !q ||
+        s.nama.toLowerCase().includes(q) ||
+        s.nik.toLowerCase().includes(q) ||
+        s.wilayah.toLowerCase().includes(q);
 
       const matchStatus =
         filterStatus === 'Semua' ||
@@ -208,6 +237,7 @@ export default function GpsDesktop() {
       subtitle: `${s.status} • ${s.wilayah}`,
       tooltip: `${s.nama} — ${s.status}`,
       details: {
+        NIK: s.nik,
         'Toko Tujuan': s.tokoTujuan,
         'Baterai / Sinyal': `${s.battery} • ${s.network}`,
         'Pembaruan Terakhir': s.lastUpdate,
@@ -330,7 +360,7 @@ export default function GpsDesktop() {
             >
               <TextField
                 size="small"
-                placeholder="Cari nama sales atau wilayah..."
+                placeholder="Cari nama sales, NIK, atau wilayah..."
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 InputProps={{
