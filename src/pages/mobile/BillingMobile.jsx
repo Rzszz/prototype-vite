@@ -289,6 +289,7 @@ export default function BillingMobile() {
     () => ({
       outlets,
       sales: salesList,
+      bank: banks,
       banks,
       produk: produkList,
       perusahaan: companyList,

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
 import Button from '@mui/material/Button';
@@ -40,6 +40,7 @@ import { useToast } from '../../components/ui/ToastProvider';
 import { formatRupiah, todayISO } from '../../utils/helpers';
 import { openInvoicePdf, shareInvoiceWhatsApp } from '../../utils/invoicePdf';
 import { apiRequest, unwrapPaginated } from '../../utils/api';
+import { fetchReferenceList } from '../../hooks/useApiResource';
 
 export default function Billing() {
   const { user } = useAuth();
@@ -47,6 +48,8 @@ export default function Billing() {
   const isFinance = user?.role === 'finance';
 
   const [invoices, setInvoices] = useState([]);
+  const [companyList, setCompanyList] = useState([]);
+  const [bankList, setBankList] = useState([]);
   const [totalRows, setTotalRows] = useState(0);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -63,6 +66,21 @@ export default function Billing() {
   const [page, setPage] = useState(0);
   const [rowsPerPage, setRowsPerPage] = useState(10);
 
+  useEffect(() => {
+    let active = true;
+    Promise.all([
+      fetchReferenceList('perusahaan').catch(() => []),
+      fetchReferenceList('bank').catch(() => []),
+    ]).then(([comps, banks]) => {
+      if (!active) return;
+      setCompanyList(comps);
+      setBankList(banks);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const loadInvoices = useCallback(async () => {
     setLoading(true);
     try {
@@ -74,6 +92,7 @@ export default function Billing() {
       if (statusFilter === 'lunas') params.set('status_pembayaran', 'paid');
       if (statusFilter === 'belum') params.set('status_pembayaran', 'unpaid');
       if (statusFilter === 'dibatalkan') params.set('status_dokumen', 'cancelled');
+      if (dateFilter) params.set('tanggal', dateFilter);
 
       const res = await apiRequest(`/v1/invoices?${params.toString()}`);
       const { items, meta } = unwrapPaginated(res);
@@ -84,11 +103,19 @@ export default function Billing() {
     } finally {
       setLoading(false);
     }
-  }, [page, rowsPerPage, q, statusFilter, toast]);
+  }, [page, rowsPerPage, q, statusFilter, dateFilter, toast]);
 
   useEffect(() => {
     loadInvoices();
   }, [loadInvoices]);
+
+  const pdfContext = useMemo(
+    () => ({
+      perusahaan: companyList,
+      bank: bankList,
+    }),
+    [companyList, bankList]
+  );
 
   const isCancelled = (i) =>
     ['batal', 'dibatalkan', 'cancelled'].includes(String(i?.status_dokumen || '').toLowerCase());
@@ -595,10 +622,22 @@ export default function Billing() {
         </DialogContent>
         <DialogActions sx={{ p: 2, gap: 1 }}>
           <Button variant="outlined" color="inherit" onClick={() => setDetailId(null)}>Tutup</Button>
-          <Button variant="outlined" startIcon={<PrintRoundedIcon />} onClick={() => openInvoicePdf(detailInvoice, {})}>
+          <Button
+            variant="outlined"
+            startIcon={<PrintRoundedIcon />}
+            onClick={() => {
+              const ok = openInvoicePdf(detailInvoice, pdfContext);
+              if (!ok) toast('Izinkan popup browser untuk mencetak PDF.', 'warning');
+            }}
+          >
             Cetak PDF
           </Button>
-          <Button variant="outlined" color="success" startIcon={<ShareRoundedIcon />} onClick={() => shareInvoiceWhatsApp(detailInvoice, {})}>
+          <Button
+            variant="outlined"
+            color="success"
+            startIcon={<ShareRoundedIcon />}
+            onClick={() => shareInvoiceWhatsApp(detailInvoice, pdfContext)}
+          >
             Kirim WhatsApp
           </Button>
         </DialogActions>

@@ -33,7 +33,7 @@ import { useAuth } from '../../store/AuthContext';
 import { useToast } from '../../components/ui/ToastProvider';
 import ConfirmDialog from './ConfirmDialogMobile';
 import StatusChip from './StatusChipMobile';
-import { formatRupiah } from '../../utils/helpers';
+import { formatRupiah, TAX_RATE } from '../../utils/helpers';
 import { apiRequest, getServerErrorMessage } from '../../utils/api';
 import { fetchReferenceList } from '../../hooks/useApiResource';
 
@@ -103,8 +103,8 @@ export default function OrderDetailDialog({ open, orderId, onClose, canApprove =
     setLoading(true);
     try {
       const [ordRes, bankList] = await Promise.all([
-        apiRequest(`/v1/pesanan/${orderId}`),
-        fetchReferenceList('banks').catch(() => []),
+        apiRequest(`/v1/orders/${orderId}`),
+        fetchReferenceList('bank').catch(() => []),
       ]);
       setOrder(ordRes?.data ?? ordRes);
       setBanks(bankList);
@@ -137,22 +137,87 @@ export default function OrderDetailDialog({ open, orderId, onClose, canApprove =
 
   if (!open) return null;
 
-  const items = Array.isArray(order?.items)
-    ? order.items
-    : Array.isArray(order?.details)
-      ? order.details
+  const rawItems = Array.isArray(order?.details)
+    ? order.details
+    : Array.isArray(order?.items)
+      ? order.items
       : [];
 
-  const outletName = order?.outlet?.nama || order?.outlet_nama || '-';
+  const items = rawItems.map((it) => {
+    const prod = it.produk && typeof it.produk === 'object' ? it.produk : {};
+    const qty = Number(it.kuantitas ?? it.qty ?? 0);
+    const price = Number(it.harga_satuan ?? it.price ?? 0);
+    const pcsPerUnit = Number(it.pcs_per_unit) || 1;
+    const baseQty = Number(it.base_qty) || qty * pcsPerUnit;
+    const discPct = Number(it.diskon_persen ?? it.disc ?? 0);
+    const gross = price * qty;
+    const discNominal = Number(it.diskon ?? it.diskon_nominal ?? 0);
+    const effectiveDiscPct =
+      discPct > 0
+        ? discPct
+        : gross > 0 && discNominal > 0
+          ? Math.round((discNominal / gross) * 10000) / 100
+          : 0;
+    const subtotal = Number(it.subtotal ?? it.line ?? Math.max(0, gross - discNominal));
+
+    return {
+      ...it,
+      nama_produk: it.nama_produk || prod.nama_produk || prod.nama || it.name || '-',
+      sku: it.sku || prod.kode_produk || prod.sku || '-',
+      satuan:
+        it.satuan?.kode_satuan ||
+        (typeof it.satuan === 'string' ? it.satuan : it.unit) ||
+        prod.satuan_dasar?.kode_satuan ||
+        'pcs',
+      qty,
+      price,
+      pcsPerUnit,
+      baseQty,
+      discPct: effectiveDiscPct,
+      discNominal,
+      subtotal,
+    };
+  });
+
+  const nomorOrder = order?.nomor_order || order?.nomor_pesanan || order?.no_order || '-';
+  const statusOrder = String(order?.status_order || order?.status || 'submitted').toLowerCase();
+  const tanggalOrder = String(order?.tanggal_order || order?.tanggal || order?.created_at || '').slice(0, 10) || '-';
+  const outletName = order?.outlet?.nama_outlet || order?.outlet?.nama || order?.outlet_nama || '-';
   const salesName = order?.sales?.nama || order?.sales_nama || '-';
-  const taxPct = Math.round((Number(order?.tax_rate) || 0.11) * 100);
+  const isPaid = Boolean(
+    order?.is_paid ||
+    ['lunas', 'paid'].includes(String(order?.invoice?.status_pembayaran || '').toLowerCase())
+  );
+
+  const subtotalVal = Number(
+    order?.subtotal ?? items.reduce((s, x) => s + x.subtotal, 0)
+  );
+  const grandTotalVal = Number(order?.grand_total ?? order?.total ?? 0);
+  const taxRateVal = Number(order?.tax_rate ?? TAX_RATE);
+  const taxPct = Math.round(taxRateVal * 100);
+  const taxVal = Number(
+    order?.pajak ??
+    order?.tax ??
+    (grandTotalVal > subtotalVal ? Math.round((grandTotalVal - subtotalVal) * 100) / 100 : Math.round(subtotalVal * taxRateVal))
+  );
+  const diskonTotalVal = Number(
+    order?.diskon_total ??
+    order?.discTotal ??
+    items.reduce((s, x) => s + x.discNominal, 0)
+  );
 
   const payLabel = (o) => {
     if (!o) return '-';
-    switch (o.metode_pembayaran) {
-      case 'transfer': {
-        const b = banks.find((x) => String(x.id) === String(o.bank_id));
-        return b ? `Transfer — ${b.nama} (${b.no_rekening})` : 'Transfer Bank';
+    const m = String(o.metode_pembayaran || '').toLowerCase();
+    switch (m) {
+      case 'transfer':
+      case 'transfer bank': {
+        const b =
+          (o.bank && typeof o.bank === 'object' ? o.bank : null) ||
+          banks.find((x) => String(x.id) === String(o.bank_id));
+        const bName = b?.nama_bank || b?.nama;
+        const bRek = b?.nomor_rekening || b?.no_rekening;
+        return bName ? `Transfer — ${bName}${bRek ? ` (${bRek})` : ''}` : 'Transfer Bank';
       }
       case 'termin':
         return `Termin ${o.termin_hari || 14} hari`;
@@ -170,7 +235,7 @@ export default function OrderDetailDialog({ open, orderId, onClose, canApprove =
     if (acting) return;
     setActing(true);
     try {
-      const res = await apiRequest(`/v1/pesanan/${order.id}/approve`, {
+      const res = await apiRequest(`/v1/orders/${order.id}/approve`, {
         method: 'POST',
         body: JSON.stringify({ approved_by: user?.nama }),
       });
@@ -191,9 +256,9 @@ export default function OrderDetailDialog({ open, orderId, onClose, canApprove =
 
     setActing(true);
     try {
-      const res = await apiRequest(`/v1/pesanan/${order.id}/reject`, {
+      const res = await apiRequest(`/v1/orders/${order.id}/reject`, {
         method: 'POST',
-        body: JSON.stringify({ alasan_tolak: v, decided_by: user?.nama }),
+        body: JSON.stringify({ alasan_tolak: v, alasan_penolakan: v, decided_by: user?.nama }),
       });
       setRejectOpen(false);
       await loadOrder();
@@ -207,13 +272,13 @@ export default function OrderDetailDialog({ open, orderId, onClose, canApprove =
   };
 
   const cancelOrder = async () => {
-    if (!canApprove || !['submitted', 'approved'].includes(order?.status)) {
+    if (!canApprove || !['submitted', 'approved'].includes(statusOrder)) {
       setConfirmCancel(false);
       return;
     }
     setActing(true);
     try {
-      const res = await apiRequest(`/v1/pesanan/${order.id}/cancel`, {
+      const res = await apiRequest(`/v1/orders/${order.id}/cancel`, {
         method: 'POST',
         body: JSON.stringify({ cancelled_by: user?.nama }),
       });
@@ -232,19 +297,21 @@ export default function OrderDetailDialog({ open, orderId, onClose, canApprove =
     if (acting) return;
     setActing(true);
     try {
-      const res = await apiRequest(`/v1/pesanan/${order.id}/status`, {
+      const res = await apiRequest(`/v1/orders/${order.id}/status`, {
         method: 'PATCH',
-        body: JSON.stringify({ status: to }),
+        body: JSON.stringify({ status_order: to, status: to }),
       });
       await loadOrder();
       if (onChanged) onChanged();
-      toast(res?.message || `Status ${order.nomor_pesanan || order.no_order} → ${STATUS_LABEL[to]}.`, 'success');
+      toast(res?.message || `Status ${nomorOrder} → ${STATUS_LABEL[to]}.`, 'success');
     } catch (err) {
       toast(getServerErrorMessage(err, 'Gagal memperbarui status order.'), 'error');
     } finally {
       setActing(false);
     }
   };
+
+  const alasanTolak = order?.alasan_tolak || order?.alasan_penolakan;
 
   return (
     <>
@@ -289,24 +356,24 @@ export default function OrderDetailDialog({ open, orderId, onClose, canApprove =
             </Box>
           ) : (
             <>
-              {order.status === 'submitted' && (
+              {statusOrder === 'submitted' && (
                 <Alert severity="warning" sx={{ mb: 2.5, borderRadius: 1 }}>
                   Menunggu persetujuan <b>Supervisor</b> — Admin &amp; Finance hanya dapat memantau data.
                 </Alert>
               )}
-              {order.status === 'rejected' && (
+              {statusOrder === 'rejected' && (
                 <Alert severity="error" sx={{ mb: 2.5, borderRadius: 1 }}>
                   Order ditolak Supervisor — proses tidak dilanjutkan.
                 </Alert>
               )}
-              {order.status === 'cancelled' && (
+              {statusOrder === 'cancelled' && (
                 <Alert severity="error" icon={<BlockRoundedIcon fontSize="small" />} sx={{ mb: 2.5, borderRadius: 1 }}>
                   Order dibatalkan — stok barang telah dikembalikan ke gudang penyimpanan.
                 </Alert>
               )}
-              {order.status === 'completed' && (
+              {statusOrder === 'completed' && (
                 <Alert severity="success" icon={<CheckCircleRoundedIcon fontSize="small" />} sx={{ mb: 2.5, borderRadius: 1 }}>
-                  Order selesai{order.is_paid ? ' dan pembayaran sudah lunas.' : ' — menunggu penyelesaian tagihan di modul Billing.'}
+                  Order selesai{isPaid ? ' dan pembayaran sudah lunas.' : ' — menunggu penyelesaian tagihan di modul Billing.'}
                 </Alert>
               )}
 
@@ -319,18 +386,18 @@ export default function OrderDetailDialog({ open, orderId, onClose, canApprove =
                   mb: 3,
                 }}
               >
-                <KV label="No. Pesanan" value={order.nomor_pesanan || order.no_order} />
-                <KV label="Status Pesanan" value={<StatusChip kind="order" status={order.status} />} />
-                <KV label="Tanggal Order" value={order.tanggal} />
+                <KV label="No. Pesanan" value={nomorOrder} />
+                <KV label="Status Pesanan" value={<StatusChip kind="order" status={statusOrder} />} />
+                <KV label="Tanggal Order" value={tanggalOrder} />
                 <KV
                   label="Status Pembayaran"
                   value={
-                    order.is_paid ? (
+                    isPaid ? (
                       <Chip
                         size="small"
                         color="success"
                         icon={<PaymentsRoundedIcon />}
-                        label={`Lunas — ${order.paid_method || 'Terverifikasi'}`}
+                        label={`Lunas — ${order.paid_method || order.metode_pembayaran || 'Terverifikasi'}`}
                         sx={{ height: 22, fontWeight: 700, borderRadius: 1 }}
                       />
                     ) : (
@@ -342,9 +409,9 @@ export default function OrderDetailDialog({ open, orderId, onClose, canApprove =
                 <KV label="Syarat Pembayaran" value={payLabel(order)} />
                 <KV label="Outlet Tujuan" value={outletName} />
                 {order.approved_by ? (
-                  <KV label="Disetujui Oleh" value={`${order.approved_by} • ${order.approved_at || ''}`} />
-                ) : order.alasan_tolak ? (
-                  <KV label="Alasan Ditolak" value={order.alasan_tolak} />
+                  <KV label="Disetujui Oleh" value={`${order.approved_by?.nama || order.approved_by} • ${order.approved_at || ''}`} />
+                ) : alasanTolak ? (
+                  <KV label="Alasan Ditolak" value={alasanTolak} />
                 ) : (
                   <KV label="Alur Approval" value="Menunggu verifikasi supervisor" />
                 )}
@@ -356,50 +423,45 @@ export default function OrderDetailDialog({ open, orderId, onClose, canApprove =
 
               {isMobile ? (
                 <Stack spacing={1} sx={{ mb: 2 }}>
-                  {items.map((i, idx) => {
-                    const disc = Number(i.diskon_persen ?? i.disc) || 0;
-                    const pcsPerUnit = Number(i.pcs_per_unit) || 1;
-                    const baseQty = Number(i.base_qty) || (Number(i.qty) || 0) * pcsPerUnit;
-                    return (
-                      <Box
-                        key={i.produk_id || i.id || idx}
-                        sx={{
-                          p: 1.25,
-                          borderRadius: 1,
-                          border: '1px solid',
-                          borderColor: 'divider',
-                          bgcolor: 'background.paper',
-                        }}
-                      >
-                        <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1} sx={{ mb: 0.5 }}>
-                          <Typography fontWeight={750} fontSize={13.5} noWrap sx={{ flex: 1 }}>
-                            {i.nama_produk || i.produk?.nama_produk || i.name}
-                          </Typography>
-                          <Typography
-                            variant="body2"
-                            fontWeight={800}
-                            sx={{ fontVariantNumeric: 'tabular-nums', color: 'primary.main', flexShrink: 0 }}
-                          >
-                            {formatRupiah(i.subtotal ?? i.line)}
-                          </Typography>
-                        </Stack>
-                        <Stack direction="row" justifyContent="space-between" alignItems="center">
-                          <Typography variant="caption" color="text.secondary" sx={{ fontVariantNumeric: 'tabular-nums' }}>
-                            {i.qty} {i.satuan || i.unit} × {formatRupiah(i.harga_satuan ?? i.price)}
-                            {pcsPerUnit > 1 ? ` (base_qty: ${baseQty} pcs)` : ''}
-                          </Typography>
-                          {disc > 0 && (
-                            <Chip
-                              size="small"
-                              label={`Disc ${disc}%`}
-                              color="warning"
-                              sx={{ height: 20, fontSize: '0.675rem', fontWeight: 700, borderRadius: '4px' }}
-                            />
-                          )}
-                        </Stack>
-                      </Box>
-                    );
-                  })}
+                  {items.map((i, idx) => (
+                    <Box
+                      key={i.produk_id || i.id || idx}
+                      sx={{
+                        p: 1.25,
+                        borderRadius: 1,
+                        border: '1px solid',
+                        borderColor: 'divider',
+                        bgcolor: 'background.paper',
+                      }}
+                    >
+                      <Stack direction="row" justifyContent="space-between" alignItems="center" spacing={1} sx={{ mb: 0.5 }}>
+                        <Typography fontWeight={750} fontSize={13.5} noWrap sx={{ flex: 1 }}>
+                          {i.nama_produk}
+                        </Typography>
+                        <Typography
+                          variant="body2"
+                          fontWeight={800}
+                          sx={{ fontVariantNumeric: 'tabular-nums', color: 'primary.main', flexShrink: 0 }}
+                        >
+                          {formatRupiah(i.subtotal)}
+                        </Typography>
+                      </Stack>
+                      <Stack direction="row" justifyContent="space-between" alignItems="center">
+                        <Typography variant="caption" color="text.secondary" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                          {i.qty} {i.satuan} × {formatRupiah(i.price)}
+                          {i.pcsPerUnit > 1 ? ` (base_qty: ${i.baseQty} pcs)` : ''}
+                        </Typography>
+                        {i.discPct > 0 && (
+                          <Chip
+                            size="small"
+                            label={`Disc ${i.discPct}%`}
+                            color="warning"
+                            sx={{ height: 20, fontSize: '0.675rem', fontWeight: 700, borderRadius: '4px' }}
+                          />
+                        )}
+                      </Stack>
+                    </Box>
+                  ))}
                 </Stack>
               ) : (
                 <Table size="small" sx={{ border: '1px solid', borderColor: 'divider', borderRadius: 1, mb: 2.5 }}>
@@ -413,33 +475,29 @@ export default function OrderDetailDialog({ open, orderId, onClose, canApprove =
                     </TableRow>
                   </TableHead>
                   <TableBody>
-                    {items.map((i, idx) => {
-                      const pcsPerUnit = Number(i.pcs_per_unit) || 1;
-                      const baseQty = Number(i.base_qty) || (Number(i.qty) || 0) * pcsPerUnit;
-                      return (
-                        <TableRow key={i.produk_id || i.id || idx}>
-                          <TableCell>
-                            <Typography variant="body2" fontWeight={650}>{i.nama_produk || i.name}</Typography>
-                            <Typography variant="caption" color="text.secondary">{i.sku}</Typography>
-                          </TableCell>
-                          <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
-                            {i.qty} {i.satuan || i.unit}
-                            {pcsPerUnit > 1 && (
-                              <Typography variant="caption" color="text.secondary" display="block">
-                                Setara {baseQty} pcs
-                              </Typography>
-                            )}
-                          </TableCell>
-                          <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
-                            {formatRupiah(i.harga_satuan ?? i.price)}
-                          </TableCell>
-                          <TableCell align="center">{i.diskon_persen ?? i.disc ?? 0}%</TableCell>
-                          <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
-                            <b>{formatRupiah(i.subtotal ?? i.line)}</b>
-                          </TableCell>
-                        </TableRow>
-                      );
-                    })}
+                    {items.map((i, idx) => (
+                      <TableRow key={i.produk_id || i.id || idx}>
+                        <TableCell>
+                          <Typography variant="body2" fontWeight={650}>{i.nama_produk}</Typography>
+                          <Typography variant="caption" color="text.secondary">{i.sku}</Typography>
+                        </TableCell>
+                        <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                          {i.qty} {i.satuan}
+                          {i.pcsPerUnit > 1 && (
+                            <Typography variant="caption" color="text.secondary" display="block">
+                              Setara {i.baseQty} pcs
+                            </Typography>
+                          )}
+                        </TableCell>
+                        <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                          {formatRupiah(i.price)}
+                        </TableCell>
+                        <TableCell align="center">{i.discPct}%</TableCell>
+                        <TableCell align="right" sx={{ fontVariantNumeric: 'tabular-nums' }}>
+                          <b>{formatRupiah(i.subtotal)}</b>
+                        </TableCell>
+                      </TableRow>
+                    ))}
                   </TableBody>
                 </Table>
               )}
@@ -449,7 +507,7 @@ export default function OrderDetailDialog({ open, orderId, onClose, canApprove =
                   display: 'grid',
                   gridTemplateColumns: {
                     xs: '1fr',
-                    sm: (order.diskon_total || order.discTotal || 0) > 0 ? 'repeat(4, 1fr)' : 'repeat(3, 1fr)',
+                    sm: diskonTotalVal > 0 ? 'repeat(4, 1fr)' : 'repeat(3, 1fr)',
                   },
                   gap: 1.5,
                   p: 1.5,
@@ -460,25 +518,25 @@ export default function OrderDetailDialog({ open, orderId, onClose, canApprove =
                   mb: 2,
                 }}
               >
-                {(order.diskon_total || order.discTotal || 0) > 0 && (
+                {diskonTotalVal > 0 && (
                   <Box>
                     <Typography variant="caption" color="warning.dark" fontWeight={700} display="block">TOTAL DISKON</Typography>
                     <Typography variant="body2" fontWeight={700} color="warning.dark" sx={{ fontVariantNumeric: 'tabular-nums' }}>
-                      -{formatRupiah(order.diskon_total ?? order.discTotal)}
+                      -{formatRupiah(diskonTotalVal)}
                     </Typography>
                   </Box>
                 )}
                 <Box>
                   <Typography variant="caption" color="text.secondary" fontWeight={700} display="block">SUBTOTAL</Typography>
-                  <Typography variant="body2" fontWeight={700} sx={{ fontVariantNumeric: 'tabular-nums' }}>{formatRupiah(order.subtotal || 0)}</Typography>
+                  <Typography variant="body2" fontWeight={700} sx={{ fontVariantNumeric: 'tabular-nums' }}>{formatRupiah(subtotalVal)}</Typography>
                 </Box>
                 <Box>
                   <Typography variant="caption" color="text.secondary" fontWeight={700} display="block">PPN {taxPct}%</Typography>
-                  <Typography variant="body2" fontWeight={700} sx={{ fontVariantNumeric: 'tabular-nums' }}>{formatRupiah(order.pajak ?? order.tax ?? 0)}</Typography>
+                  <Typography variant="body2" fontWeight={700} sx={{ fontVariantNumeric: 'tabular-nums' }}>{formatRupiah(taxVal)}</Typography>
                 </Box>
                 <Box>
                   <Typography variant="caption" color="primary.main" fontWeight={800} display="block">TOTAL ORDER</Typography>
-                  <Typography variant="subtitle1" fontWeight={850} color="primary.main" sx={{ fontVariantNumeric: 'tabular-nums', lineHeight: 1.2 }}>{formatRupiah(order.total || 0)}</Typography>
+                  <Typography variant="subtitle1" fontWeight={850} color="primary.main" sx={{ fontVariantNumeric: 'tabular-nums', lineHeight: 1.2 }}>{formatRupiah(grandTotalVal)}</Typography>
                 </Box>
               </Box>
 
@@ -504,7 +562,7 @@ export default function OrderDetailDialog({ open, orderId, onClose, canApprove =
           >
             {!isMobile && <Button onClick={onClose}>Tutup</Button>}
 
-            {canApprove && (order.status === 'submitted' || order.status === 'approved') && (
+            {canApprove && (statusOrder === 'submitted' || statusOrder === 'approved') && (
               <Button
                 color="error"
                 variant="outlined"
@@ -515,7 +573,7 @@ export default function OrderDetailDialog({ open, orderId, onClose, canApprove =
                 Batalkan
               </Button>
             )}
-            {canApprove && order.status === 'submitted' && (
+            {canApprove && statusOrder === 'submitted' && (
               <>
                 <Button
                   color="error"
@@ -536,17 +594,17 @@ export default function OrderDetailDialog({ open, orderId, onClose, canApprove =
                 </Button>
               </>
             )}
-            {canApprove && order.status === 'approved' && (
+            {canApprove && statusOrder === 'approved' && (
               <Button variant="contained" disabled={acting} startIcon={<AutorenewRoundedIcon />} onClick={() => advance('processing')}>
                 Proses Order
               </Button>
             )}
-            {canApprove && order.status === 'processing' && (
+            {canApprove && statusOrder === 'processing' && (
               <Button variant="contained" disabled={acting} startIcon={<LocalShippingRoundedIcon />} onClick={() => advance('shipped')}>
                 Tandai Dikirim
               </Button>
             )}
-            {canApprove && order.status === 'shipped' && (
+            {canApprove && statusOrder === 'shipped' && (
               <Button variant="contained" color="success" disabled={acting} startIcon={<DoneAllRoundedIcon />} onClick={() => advance('completed')}>
                 Tandai Selesai
               </Button>
@@ -562,7 +620,7 @@ export default function OrderDetailDialog({ open, orderId, onClose, canApprove =
         fullWidth
         PaperProps={{ sx: { borderRadius: 1 } }}
       >
-        <DialogTitle sx={{ fontWeight: 800 }}>Tolak Order — {order?.nomor_pesanan || order?.no_order}</DialogTitle>
+        <DialogTitle sx={{ fontWeight: 800 }}>Tolak Order — {nomorOrder}</DialogTitle>
         <DialogContent dividers sx={{ overflowX: 'hidden' }}>
           <TextField
             label="Alasan penolakan (wajib)"
@@ -590,7 +648,7 @@ export default function OrderDetailDialog({ open, orderId, onClose, canApprove =
         onClose={() => !acting && setConfirmCancel(false)}
         onConfirm={cancelOrder}
         title="Batalkan Order"
-        message={`Batalkan ${order?.nomor_pesanan || order?.no_order}? Pembatalan hanya diizinkan Supervisor saat status Submitted/Approved. Tindakan ini tidak dapat dibatalkan.`}
+        message={`Batalkan ${nomorOrder}? Pembatalan hanya diizinkan Supervisor saat status Submitted/Approved. Tindakan ini tidak dapat dibatalkan.`}
         confirmLabel={acting ? 'Membatalkan…' : 'Ya, Batalkan'}
         confirmColor="error"
       />
